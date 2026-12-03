@@ -54,6 +54,7 @@ class HotkeyRouter:
         self._held: set[str] = set()
         self._sequences: list[str] = []
         self._key_override: KeyOverride | None = None
+        self._focus_check: str | None = None
 
     def attach_tree(self, widget: tk.Misc | None = None) -> None:
         current = widget or self.root
@@ -101,6 +102,21 @@ class HotkeyRouter:
         if key_override is not None:
             self.root.bind_class(self.bindtag, "<KeyPress>", self._generic_keypress)
             self._sequences.append("<KeyPress>")
+        self.root.bind_class(self.bindtag, "<FocusOut>", self._focus_left)
+        self._sequences.append("<FocusOut>")
+
+    def _focus_left(self, _event: tk.Event) -> None:
+        if self._held and self._focus_check is None:
+            self._focus_check = self.root.after_idle(self._release_if_unfocused)
+
+    def _release_if_unfocused(self) -> None:
+        self._focus_check = None
+        try:
+            focus = self.root.focus_get()
+            if focus is None or self.bindtag not in focus.bindtags():
+                self._held.clear()
+        except tk.TclError:
+            self._held.clear()
 
     def _handle_override(self, event: tk.Event) -> bool:
         return bool(self._key_override and self._key_override(event))
@@ -109,6 +125,12 @@ class HotkeyRouter:
         return "break" if self._handle_override(event) else None
 
     def clear(self) -> None:
+        if self._focus_check is not None:
+            try:
+                self.root.after_cancel(self._focus_check)
+            except tk.TclError:
+                pass
+            self._focus_check = None
         for sequence in self._sequences:
             try:
                 self.root.unbind_class(self.bindtag, sequence)

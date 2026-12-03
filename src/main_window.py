@@ -255,6 +255,7 @@ class MainWindow:
         self._warning_active = False
         self._assist_warning_attempt_id: int | None = None
         self._automatic_analysis_ids: set[int] = set()
+        self._automatic_events_after_ns = 0
         self._automatic_calibration_suspect = False
         self._top_view_window: TopViewProjectionWindow | None = None
         self._top_view_loading_dialog: ProjectionProgressDialog | None = None
@@ -2833,6 +2834,31 @@ class MainWindow:
             self._show_message(self._t("system.paused_message"), 5)
             return
         if self.playback.mode is PlaybackMode.LIVE:
+            self._automatic_events_after_ns = time.monotonic_ns()
+            recent = self.attempts.get_attempt(self._selected_action_attempt_id or -1)
+            if (
+                recent is not None
+                and (recent.attempt_id in self._automatic_analysis_ids or recent.automatic_advisory)
+                and recent.decision is AttemptDecision.NOT_DECIDED
+                and (not self.config.competition.enabled or (
+                    recent.competitor_group == self.competition.current_group()
+                    and recent.competitor_number == self.competition.current_competitor()
+                ))
+                and time.monotonic_ns() - recent.created_monotonic_ns
+                <= int(self.config.takeoff_assist.automatic_cooldown_seconds * 1e9)
+                and self.playback.select_attempt(recent.attempt_id, at_freeze=False)
+            ):
+                index = recent.automatic_advisory_frame_index
+                if index is None:
+                    index = recent.freeze_frame_index
+                self.playback.attempt_frame_index = index
+                self._last_replay_key = None
+                self.timeline.detail_center_ns = None
+                self.athlete_timer.stop()
+                self._update_athlete_timer_display()
+                self._refresh_attempts()
+                return
+            self._automatic_analysis_ids.clear()
             assignment = self.competition.assignment_for_current(self.attempts.attempts())
             if self.config.competition.enabled and assignment is None:
                 if self._maybe_start_final_round():
@@ -2916,6 +2942,8 @@ class MainWindow:
         returning_from_replay = self.playback.mode is not PlaybackMode.LIVE
         if complete_rotation and not self._complete_current_attempt_for_rotation():
             return False
+        self._automatic_events_after_ns = time.monotonic_ns()
+        self._automatic_analysis_ids.clear()
         self.playback.go_live(); self._last_replay_key = None
         if returning_from_replay:
             self.timeline.animate_return_to_live()
@@ -3125,11 +3153,14 @@ class MainWindow:
         candidate_frame_indices = (frame_index,)
         # Neighbours are hidden segmentation references only; they are never
         # offered as alternate frames to the operator.
-        reference_indices = tuple(
+        background_indices = tuple(
+            max(0, frame_index - max(1, round(fps * seconds))) for seconds in (.64, .48, .32)
+        )
+        reference_indices = (*background_indices, *(
             frame_index + delta
             for delta in (-3, -2, -1, 1, 2, 3)
             if 0 <= frame_index + delta < frame_count
-        )
+        ))
         current_signature = self._top_view_camera_signature()
         stored = self._stored_top_view_calibration()
         configured_roi = (self.config.display.board_roi_x, self.config.display.board_roi_y, self.config.display.board_roi_width, self.config.display.board_roi_height)
@@ -3158,6 +3189,7 @@ class MainWindow:
             AdvisoryStatus.FOUL.value: self._t("assist.automatic.foul"),
             AdvisoryStatus.REVIEW.value: self._t("assist.automatic.review"),
         }
+        advisory_status = attempt.automatic_advisory if attempt.automatic_advisory_frame_index == frame_index else ""
         self._top_view_window = TopViewProjectionWindow(
             self.root, self.palette, self.config.general.language, attempt_id, packets, target_timestamp_ns,
             preview_roi, preview_calibration, preview_warning, current_signature,
@@ -3169,10 +3201,10 @@ class MainWindow:
             on_foul_area_saved=self._save_projection_foul_area,
             start_fullscreen=True,
             auto_start=False,
-            automatic_advisory_status=attempt.automatic_advisory,
-            automatic_advisory_label=advisory_labels.get(attempt.automatic_advisory, ""),
+            automatic_advisory_status=advisory_status,
+            automatic_advisory_label=advisory_labels.get(advisory_status, ""),
             automatic_advisory_confidence=(
-                attempt.automatic_advisory_confidence if attempt.automatic_advisory else None
+                attempt.automatic_advisory_confidence if advisory_status else None
             ),
         )
         self._top_view_window.open_pending_review()
@@ -3706,6 +3738,7 @@ class MainWindow:
         if (
             self._closing or self._system_paused or self.playback.mode is not PlaybackMode.LIVE
             or self._board_calibration_wizard is not None
+            or event.timestamp_ns < self._automatic_events_after_ns
             or not self.config.takeoff_assist.automatic_monitor_enabled
             or not self._takeoff_assist_entitled
         ):
@@ -3797,6 +3830,7 @@ class MainWindow:
         Thread(target=worker, name=f"automatic-takeoff-{attempt_id}", daemon=True).start()
 
     def _handle_automatic_takeoff_result(self, attempt_id: int, advisory: AutomaticAdvisory) -> None:
+        is_automatic = attempt_id in self._automatic_analysis_ids
         self._automatic_analysis_ids.discard(attempt_id)
         if self.attempts.get_attempt(attempt_id) is None:
             return
@@ -3805,7 +3839,8 @@ class MainWindow:
             advisory.signed_clearance_cm, advisory.uncertainty_cm, advisory.reason,
             advisory.engine, advisory.elapsed_ms,
         )
-        if self.playback.mode is not PlaybackMode.LIVE and self.playback.attempt_id != attempt_id:
+        is_live = self.playback.mode is PlaybackMode.LIVE
+        if (is_live and not is_automatic) or (not is_live and self.playback.attempt_id != attempt_id):
             return
         symbols = {AdvisoryStatus.VALID: "✓", AdvisoryStatus.FOUL: "✕", AdvisoryStatus.REVIEW: "⚠"}
         labels = {
@@ -3823,11 +3858,11 @@ class MainWindow:
         severity = NoticeSeverity.SUCCESS if advisory.status is AdvisoryStatus.VALID else NoticeSeverity.WARNING
         reason = self._t(advisory.reason_key) if advisory.reason_key else advisory.reason
         self._show_message(f"{label} — {reason}", 10, severity)
-        if advisory.status is AdvisoryStatus.FOUL and self.config.takeoff_assist.automatic_foul_sound:
+        if is_automatic and advisory.status is AdvisoryStatus.FOUL and self.config.takeoff_assist.automatic_foul_sound:
             self._play_foul_signal()
         action = self.config.takeoff_assist.automatic_post_action
         should_freeze = action == "freeze" or (action == "smart" and advisory.status is not AdvisoryStatus.VALID)
-        if should_freeze and self.playback.select_attempt(attempt_id, at_freeze=False):
+        if is_automatic and is_live and should_freeze and self.playback.select_attempt(attempt_id, at_freeze=False):
             self.playback.attempt_frame_index = advisory.frame_index
             self._selected_action_attempt_id = attempt_id
             self._last_replay_key = None
@@ -3915,6 +3950,8 @@ class MainWindow:
         Thread(target=worker, name=f"takeoff-assist-{attempt_id}", daemon=True).start()
 
     def _handle_takeoff_candidate(self, attempt_id: int, index: int, confidence: float) -> None:
+        if self.playback.mode is not PlaybackMode.ATTEMPT or self.playback.attempt_id != attempt_id:
+            return
         a = self.config.takeoff_assist
         if confidence < a.minimum_confidence:
             detail = f"Take-off Assist failed: candidate confidence was only {confidence:.0%}; playhead was not moved."
@@ -3922,7 +3959,6 @@ class MainWindow:
             self._show_message(detail, 6); return
         self._clear_assist_warning()
         self._show_message(f"Take-off Assist found a motion peak near the board ({confidence:.0%}).", 5)
-        if self.playback.attempt_id != attempt_id: return
         if a.quick_review_enabled: self._start_quick_review(attempt_id, index)
         elif a.auto_seek_after_freeze:
             self.playback.attempt_frame_index = index; self._last_replay_key = None

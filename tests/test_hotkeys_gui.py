@@ -60,3 +60,30 @@ def test_space_beats_focused_button():
     assert frames == []
     assert freezes == [1, 1]
     router.close(); root.destroy()
+
+
+def test_freeze_key_recovers_if_focus_changes_before_release():
+    root = tk.Tk()
+    child = tk.Toplevel(root)
+    router = HotkeyRouter(root)
+    hits = []
+    try:
+        router.attach_tree()
+        # A projection window opened after installation has its own bindings.
+        child.bindtags(tuple(tag for tag in child.bindtags() if tag != router.bindtag))
+        router.install({"freeze_toggle": "space"}, {"freeze_toggle": lambda: hits.append(1)})
+        root.update()
+        root.focus_force()
+        root.event_generate("<KeyPress-space>")
+        root.update()
+        child.focus_force()
+        root.update()
+        child.event_generate("<KeyRelease-space>")
+        root.focus_force()
+        root.update()
+        root.event_generate("<KeyPress-space>")
+        root.update()
+        assert hits == [1, 1]
+    finally:
+        router.close()
+        root.destroy()

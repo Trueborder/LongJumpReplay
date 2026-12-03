@@ -4,8 +4,10 @@ import tkinter as tk
 from types import SimpleNamespace
 
 from src.config import AppConfig, save_config
+from src.automatic_takeoff import AdvisoryStatus, AutomaticAdvisory
 from src.main_window import MainWindow
 from src.models import AttemptDecision
+from src.playback import PlaybackMode
 
 
 def _config(tmp_path) -> tuple[AppConfig, object]:
@@ -59,6 +61,39 @@ def test_not_decided_attempt_does_not_block_next_freeze(tmp_path):
     assert result["attempts"][0].rotation_completed is True
     assert result["attempts"][1].competitor_number == 2
     assert result["current_attempt"] == result["attempts"][1].attempt_id
+
+
+def test_freeze_opens_recent_automatic_pin_and_late_advice_cannot_reopen_replay(tmp_path):
+    config, path = _config(tmp_path)
+    config.takeoff_assist.automatic_post_action = "smart"
+    config.takeoff_assist.automatic_foul_sound = False
+    root = tk.Tk()
+    app = MainWindow(root, config, path)
+    result = {}
+
+    def exercise():
+        attempt = app.attempts.create_attempt(competitor_group="Boys", competitor_number=1,
+                                              competitor_attempt_number=1, select=False)
+        if attempt is None:
+            root.after(100, exercise)
+            return
+        app._selected_action_attempt_id = attempt.attempt_id
+        app._automatic_analysis_ids.add(attempt.attempt_id)
+        app.freeze_button.invoke()
+        result["opened"] = app.playback.attempt_id == attempt.attempt_id
+        result["attempts"] = len(app.attempts.attempts())
+        app.freeze_button.invoke()
+        app._handle_automatic_takeoff_result(
+            attempt.attempt_id, AutomaticAdvisory(AdvisoryStatus.FOUL, .9, 0, None, None, "test", 0.0),
+        )
+        result["mode"] = app.playback.mode
+        result["advisory"] = app.attempts.get_attempt(attempt.attempt_id).automatic_advisory
+        app.close()
+
+    root.after(650, exercise)
+    root.after(6000, lambda: root.destroy() if root.winfo_exists() else None)
+    root.mainloop()
+    assert result == {"opened": True, "attempts": 1, "mode": PlaybackMode.LIVE, "advisory": "foul"}
 
 
 def test_freeze_keeps_current_cell_and_live_advances_board(tmp_path):

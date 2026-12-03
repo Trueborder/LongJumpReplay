@@ -252,6 +252,12 @@
 - Automatic advice stays separate from the official decision. Automatic attempts join the list without selecting the replay. Smart mode stays Live after Valid and opens the decisive frame for Foul or Review. Live mode stays Live for all three.
 - The validation runner accepts an optional foul polygon in schema 2. Reports and athlete footage stay outside Git. The supplied 25 FPS AVI has decode gaps, one camera angle and only three independently visible fouls. The release gate still requires representative camera, lighting, footwear, timing and visibility strata. See `docs/codex/AUTO_DETECT_2026-12-03.md`.
 
+## Top-down evidence and manual Freeze (2026-12-03)
+
+- Board rectification is independent of the visible white board crop. The review viewport includes the adjacent approach and foul-strip pixels, and its overlays use the same transform as the raster. Clipped calibration supports visual review; centimetre measurement requires a full board.
+- A projection preview works with a session-local calibration. Operator edits retain the existing explicit save path. Automatic verdict display is tied to the stored decisive frame.
+- Manual Freeze can reopen a recent automatic pin for the current athlete. An advisory arriving after the operator returns to Live is persisted without changing playback. Real-video and synthetic checks are in `docs/codex/PROJECTION_FREEZE_2026-12-03.md`.
+
 ## EconomySuite player portal (2026-10-05)
 
 - Shared account login selects Pantheon using `?product=economysuite`; its separate dashboard is `/economysuite/*`. Player registration requires email/password without a real-name profile; `/dashboard/*` retains LongJumpReplay setup and licensing behavior.

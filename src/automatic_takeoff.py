@@ -319,6 +319,14 @@ def analyse_attempt(packets: Sequence[FramePacket], target_timestamp_ns: int,
             reason_key=reason_key,
         )
 
+    if calibration.visible_board_only:
+        return AutomaticAdvisory(
+            AdvisoryStatus.REVIEW, 0.0, fallback_index, None, None,
+            "The visible board needs a confirmed foul area for automatic advice.",
+            (time.perf_counter() - started) * 1000,
+            reason_key="assist.automatic.needs_foul_area",
+        )
+
     detected_candidate = candidate or detect_takeoff_candidate(
         packets, target_timestamp_ns, roi, before_seconds, after_seconds, target_width,
     )

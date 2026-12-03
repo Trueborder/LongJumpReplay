@@ -62,12 +62,31 @@ from src.top_view_projection import (
     rank_decoded_projection_frames,
     rank_projection_candidates,
     render_board_projection_image,
+    render_board_evidence,
     snap_brush_trace_to_edges,
     smooth_closed_outline,
     unproject_points_from_pad,
     _client_animations_enabled,
     _strong_ease_out,
 )
+
+
+def test_visible_board_projection_keeps_the_landing_strip_and_approach_pixels():
+    frame = np.full((300, 540, 3), (50, 75, 156), np.uint8)
+    board = ((100, 5), (260, 5), (260, 260), (100, 260))
+    line = ((260, 5), (260, 260))
+    band = ((260, 5), (310, 5), (310, 260), (260, 260))
+    cv2.fillConvexPoly(frame, np.asarray(board, np.int32), (223, 223, 223))
+    cv2.fillConvexPoly(frame, np.asarray(band, np.int32), (38, 42, 44))
+    cv2.circle(frame, (296, 120), 9, (0, 245, 0), cv2.FILLED)
+    cv2.circle(frame, (74, 120), 9, (220, 0, 0), cv2.FILLED)
+    calibration = create_projection_calibration(board, line, (540, 300), "camera")
+    assert calibration.visible_board_only
+    result = render_board_evidence(frame, calibration, band, (), show_overlays=False)
+    assert np.count_nonzero((result[:, :, 1] > 200) & (result[:, :, 2] < 30)) > 60
+    assert np.count_nonzero((result[:, :, 0] > 200) & (result[:, :, 2] < 30)) > 60
+    with pytest.raises(ValueError, match="full-board calibration"):
+        measure_projected_foot(((100, 100), (160, 100), (160, 140)), calibration, (540, 300))
 from src.shoe_reconstruction import (
     ReconstructionCancelled,
     ReconstructionTimedOut,

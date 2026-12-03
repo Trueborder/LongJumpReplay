@@ -18,7 +18,7 @@ from PIL import Image, ImageTk
 
 from .exporter import decode_packet
 from .models import FramePacket
-from .board_geometry import detect_partial_board
+from .board_geometry import curved_foul_outline, detect_partial_board
 from .motion_segmentation import foreground_motion_mask
 from .shoe_reconstruction import (
     ReconstructionCancelled,
@@ -52,6 +52,28 @@ class ProjectionCalibration:
     legal_side_flipped: bool = False
     camera_profile: dict[str, object] | None = None
 
+    @property
+    def visible_board_only(self) -> bool:
+        """Recognize saved visible-board geometry from the cropped-board wizard."""
+        board = np.asarray(self.board_corners, np.float32)
+        line = np.asarray(self.foul_line, np.float32)
+        if board.shape != (4, 2) or line.shape != (2, 2):
+            return False
+        # A clipped end spans the source boundary. The adjacent foul edge
+        # bounds the white quad, unlike a calibrated line inside the pad.
+        border = np.minimum(board, 1.0 - board)
+        if not np.any(np.sum(border <= .035, axis=0) >= 2):
+            return False
+        for start, end in zip(board, np.roll(board, -1, axis=0)):
+            edge = end - start
+            length = float(np.linalg.norm(edge))
+            if length < .1 or np.linalg.norm(line[1] - line[0]) < length * .50:
+                continue
+            delta = line - start
+            if np.max(np.abs(edge[0] * delta[:, 1] - edge[1] * delta[:, 0])) <= .014 * length:
+                return True
+        return False
+
 
 @dataclass(frozen=True, slots=True)
 class ProjectionCandidate:
@@ -81,6 +103,7 @@ class ProjectionAnalysisResult:
     diagnostics: tuple[str, ...] = ()
     shoe_search_roi_px: tuple[float, float, float, float] = ()
     shoe_candidate_points_px: tuple[tuple[tuple[float, float], ...], ...] = ()
+    foul_area_px: tuple[tuple[float, float], ...] = ()
 
 
 def _client_animations_enabled() -> bool:
@@ -1171,6 +1194,8 @@ def project_points_to_board_cm(
     calibration: ProjectionCalibration,
     frame_size: tuple[int, int],
 ) -> np.ndarray:
+    if calibration.visible_board_only:
+        raise ValueError("A full-board calibration is required for measurement in centimetres.")
     source_calibration = calibration
     calibration = corrected_projection_calibration(source_calibration, frame_size)
     points_px = undistort_points_for_projection(points_px, frame_size, source_calibration)
@@ -1235,6 +1260,8 @@ def measure_projected_foot(
     segmentation_variation_cm: float | None = None,
     fit_variation_cm: float = 0.0,
 ) -> ProjectionMeasurement:
+    if calibration.visible_board_only:
+        raise ValueError("A full-board calibration is required for measurement in centimetres.")
     source_calibration = calibration
     calibration = corrected_projection_calibration(source_calibration, frame_size)
     polygon_px = undistort_points_for_projection(polygon_px, frame_size, source_calibration)
@@ -1307,6 +1334,88 @@ def _hex_bgr(value: str, fallback: tuple[int, int, int]) -> tuple[int, int, int]
         return fallback
 
 
+def render_board_evidence(
+    frame: np.ndarray,
+    calibration: ProjectionCalibration,
+    foul_area_px: Sequence[Sequence[float]],
+    shoe_points_px: Sequence[Sequence[float]],
+    *,
+    background: np.ndarray | None = None,
+    show_overlays: bool = True,
+) -> np.ndarray:
+    """Rectify the evidence around the line, including both sides of the board."""
+    frame_size = (frame.shape[1], frame.shape[0])
+    scale = np.asarray(frame_size, np.float32)
+    corrected = corrected_projection_calibration(calibration, frame_size)
+    normalized_line_px = np.asarray(calibration.foul_line, np.float32) * scale
+    foul_area = np.asarray(foul_area_px, np.float32)
+    if len(foul_area) == 4 and background is not None and background.shape == frame.shape:
+        lens_scale = min(1.0, 720 / max(frame_size))
+        guide = cv2.resize(background, None, fx=lens_scale, fy=lens_scale, interpolation=cv2.INTER_AREA)
+        strip_outline = curved_foul_outline(
+            guide, foul_area * lens_scale, normalized_line_px * lens_scale,
+        ) / lens_scale
+    else:
+        strip_outline = foul_area
+    boundary = strip_outline[:-2] if len(strip_outline) > 4 else normalized_line_px
+    if len(foul_area) == 4:
+        strip_outline = strip_outline if len(strip_outline) > 4 else cv2.convexHull(foul_area).reshape(-1, 2)
+
+    physical_size = (1001, 1001)
+    homography = compute_physical_pad_homography(corrected.board_corners, corrected.foul_line, frame_size, physical_size)
+
+    def project(points: Sequence[Sequence[float]]) -> np.ndarray:
+        undistorted = undistort_points_for_projection(points, frame_size, calibration)
+        if not len(undistorted):
+            return undistorted
+        return cv2.perspectiveTransform(undistorted.reshape(-1, 1, 2), homography).reshape(-1, 2) / 1000
+
+    strip = project(strip_outline)
+    shoe = project(shoe_points_px)
+    line = project(boundary)
+    geometry = np.vstack((strip, shoe, line, ((0, 0), (1, 1))))
+    if not np.isfinite(geometry).all():
+        raise ValueError("Invalid board projection geometry")
+    # Keep judging details large and reject extreme extrapolation near a
+    # vanishing point. In particular, preserve the landing side of the line.
+    low, high = geometry.min(axis=0), geometry.max(axis=0)
+    if calibration.visible_board_only:
+        # A camera aimed at a distant end of the board can place a perfectly
+        # valid plant on the runoff-side track beside the narrow white quad.
+        if float(np.mean(line[:, 1])) > .5:
+            low[1] = min(low[1], -.72)
+        else:
+            high[1] = max(high[1], 1.72)
+    low = np.maximum((-.22, -.88), low - (.035, .12))
+    high = np.minimum((1.22, 1.88), high + (.035, .12))
+    span = high - low
+    ratio = (calibration.pad_length_cm or STANDARD_BOARD_LENGTH_CM) / (calibration.pad_width_cm or STANDARD_BOARD_WIDTH_CM)
+    width = 900
+    height = int(np.clip(round(width * span[1] / (span[0] * ratio)), 220, 680))
+    extent = (np.asarray((width, height)) - 1) / span
+    transform = np.asarray((
+        (extent[0] / 1000, 0, -low[0] * extent[0]),
+        (0, extent[1] / 1000, -low[1] * extent[1]),
+        (0, 0, 1),
+    ))
+    result = cv2.warpPerspective(
+        undistort_frame_for_projection(frame, calibration), transform @ homography, (width, height),
+        borderValue=(18, 21, 26),
+    )
+    if show_overlays:
+        for points, closed, colour, thickness in (
+            (strip, True, (135, 125, 245), 1),
+            (shoe, True, (80, 220, 170), 2),
+            (line, False, (80, 90, 250), 2),
+        ):
+            if len(points) >= 2:
+                # The renderer clips ordinary off-canvas points; the numeric
+                # clamp only protects the integer conversion of extreme ones.
+                pixels = np.rint(np.clip((points - low) * extent, -1e6, 1e6)).astype(np.int32)
+                cv2.polylines(result, [pixels], closed, colour, thickness, cv2.LINE_AA)
+    return result
+
+
 def render_board_projection_image(
     frame: np.ndarray,
     calibration: ProjectionCalibration,
@@ -1316,6 +1425,9 @@ def render_board_projection_image(
     show_overlays: bool = True,
 ) -> np.ndarray:
     """Render the evidence-first flattened board without touching Tk."""
+    if calibration.visible_board_only:
+        image = render_board_evidence(frame, calibration, (), shoe_points_px, show_overlays=show_overlays)
+        return cv2.resize(image, output_size, interpolation=cv2.INTER_AREA)
     canvas_width, canvas_height = output_size
     frame_size = (frame.shape[1], frame.shape[0])
     source_calibration = calibration
@@ -2912,18 +3024,8 @@ class TopViewProjectionWindow:
         visible = bool(self.show_outlines_var.get())
         self.source_canvas.delete("zoom")
         self._render_source()
-        candidate = self._current()
-        if self._board_result is not None and candidate is not None and self.calibration is not None and len(self._foot_points) >= 3:
-            try:
-                self._board_result = render_board_projection_image(
-                    candidate.frame_bgr,
-                    self.calibration,
-                    self._foot_points,
-                    self._foot_confidence,
-                    show_overlays=visible,
-                )
-            except (ValueError, cv2.error):
-                pass
+        if self._board_result is not None and not self._active_compute:
+            self._compute("board", open_review=False)
         self._render_result("board")
         self._render_result("overhead")
         self.status_var.set(
@@ -2966,23 +3068,42 @@ class TopViewProjectionWindow:
             foul: tuple[tuple[float, float], ...] | None = None
             failure_layer = "board"
             try:
+                compatible = [image for image in references[:3] if image.shape == frame.shape]
+                background = np.median(compatible, axis=0).astype(np.uint8) if compatible else frame
                 self._queue.put((generation, "analysis_progress", (12, "tracing_board")))
                 if cancel.is_set(): raise ReconstructionCancelled()
+                partial = None
                 if prior is not None:
                     board = tuple((x * frame.shape[1], y * frame.shape[0]) for x, y in prior.board_corners)
                 if board is None:
-                    board = detect_board_corners(frame, roi)
+                    partial = detect_partial_board(background, roi)
+                    if partial is not None:
+                        board = tuple(map(tuple, order_board_corners(partial[0])))
+                    else:
+                        board = detect_board_corners(background, roi, allow_partial=False)
                 if board is None: raise ValueError(self._text("The board edges could not be located in this frame.", "V tomto snímku se nepodařilo najít hrany prkna."))
                 failure_layer = "foul"
                 self._queue.put((generation, "analysis_progress", (38, "locating_foul")))
                 if cancel.is_set(): raise ReconstructionCancelled()
-                foul = tuple((x * frame.shape[1], y * frame.shape[0]) for x, y in prior.foul_line) if prior is not None else detect_foul_line(frame, board)
+                if prior is not None:
+                    foul = tuple((x * frame.shape[1], y * frame.shape[0]) for x, y in prior.foul_line)
+                elif partial is not None:
+                    foul = foul_line_from_area_px(partial[1], board)
+                else:
+                    foul = detect_foul_line(background, board, allow_partial=False)
                 if foul is None: raise ValueError(self._text("The foul line could not be located reliably.", "Odrazovou čáru se nepodařilo spolehlivě najít."))
                 self._queue.put((generation, "analysis_progress", (58, "correcting_lens")))
                 calibration = create_projection_calibration(board, foul, (frame.shape[1], frame.shape[0]), signature, prior)
+                if partial is not None or calibration.visible_board_only:
+                    band = tuple(map(tuple, partial[1])) if partial is not None else ()
+                    self._queue.put((generation, "analysis_result", ProjectionAnalysisResult(
+                        calibration, tuple(board), tuple(foul), (), 0.0, ("visible_board_only",),
+                        foul_area_px=band,
+                    )))
+                    return
                 failure_layer = "shoe"
                 if not calibration.camera_profile:
-                    automatic_profile = estimate_radial_profile_from_board_edges(frame, board)
+                    automatic_profile = estimate_radial_profile_from_board_edges(background, board)
                     if automatic_profile is not None:
                         calibration = replace(calibration, camera_profile=automatic_profile)
                 if cancel.is_set(): raise ReconstructionCancelled()
@@ -3150,13 +3271,13 @@ class TopViewProjectionWindow:
         if len(self._saved_foul_area) == 4 and frame_size[0] > 1:
             scale = np.asarray(frame_size, np.float32)
             self._foul_area_points = [tuple(map(float, point)) for point in np.asarray(self._saved_foul_area, np.float32) * scale]
+        elif result.foul_area_px:
+            self._foul_area_points = list(result.foul_area_px)
         else:
             self._foul_area_points = list(foul_area_from_line_px(self._foul_points, frame_size)) if len(self._foul_points) == 2 else []
         self._foot_confidence = result.shoe_confidence
         self._shoe_search_roi = result.shoe_search_roi_px
         self._shoe_candidate_points = list(result.shoe_candidate_points_px)
-        if "manual_setup" not in result.diagnostics:
-            self.on_calibration_saved(result.calibration)
         self.selection_page.grid_remove(); self.workspace_page.grid(row=1, column=0, sticky="nsew")
         self._state = "projection_workspace"
         self._invalidate_results()
@@ -3168,7 +3289,7 @@ class TopViewProjectionWindow:
         self._render_source()
         if "manual_setup" not in result.diagnostics:
             self.window.after_idle(self._open_split_review)
-            self.window.after_idle(lambda: self._compute("board"))
+            self.window.after_idle(lambda: self._compute("board", open_review=False))
 
     def _go_back(self) -> None:
         self._cancel_work(); self._generation += 1
@@ -3187,8 +3308,8 @@ class TopViewProjectionWindow:
         else:
             self.status_var.set(self._text(f"Precision mode: editing {english_label}. Drag points; click a shoe edge to add a point; right-click removes it.", f"Režim přesnosti: upravujete {czech_label}. Body táhněte; kliknutím na obrys boty přidáte bod; pravým tlačítkem jej odstraníte."))
         self._render_source()
-        if was_editing and self._edit_layer is None and self._state == "projection_workspace" and len(self._foot_points) >= 3:
-            self.window.after_idle(lambda: self._compute("overhead"))
+        if was_editing and self._edit_layer is None and self._state == "projection_workspace":
+            self.window.after_idle(lambda: self._compute("board", open_review=False))
 
     def _set_edit_toolbar(self, active: bool) -> None:
         """Leave only Done and the optional zoom switch visible while editing."""
@@ -3420,7 +3541,7 @@ class TopViewProjectionWindow:
                 self.result_badge.configure(bg=self.palette["surface2"], fg=self.palette["muted"])
             self._render_result("board"); self._render_result("overhead")
 
-    def _compute(self, target: str) -> None:
+    def _compute(self, target: str, *, open_review: bool = True) -> None:
         candidate = self._current()
         if self._active_compute:
             self.status_var.set(self._text("A projection is already being computed.", "Projekce se již počítá."))
@@ -3431,10 +3552,17 @@ class TopViewProjectionWindow:
         if self.calibration is None:
             self.status_var.set(self._text("Board calibration is missing. Edit the board and foul line first.", "Chybí kalibrace prkna. Nejprve upravte prkno a odrazovou čáru."))
             return
+        if target != "board" and self.calibration.visible_board_only:
+            self.status_var.set(self._text(
+                "Only part of the board is visible. A full board is required for measurement.",
+                "Je vidět jen část prkna. Pro měření musí být v záběru celé prkno.",
+            ))
+            return
         if len(self._foot_points) < 3 and target != "board":
             self.status_var.set(self._text("No usable shoe outline was found. Edit the shoe outline before computing.", "Nebyl nalezen použitelný obrys boty. Před výpočtem upravte obrys boty."))
             return
         self._cancel_work(); self._generation += 1; generation = self._generation
+        self._open_review_after_compute = open_review
         cancel = Event(); self._cancel = cancel; self._active_compute = target
         if target == "board":
             self._board_result = None
@@ -3449,6 +3577,7 @@ class TopViewProjectionWindow:
         self.progress_frame.grid()
         frame = candidate.frame_bgr.copy(); calibration = self.calibration; outline = tuple(self._foot_points)
         show_outlines = bool(self.show_outlines_var.get())
+        foul_area = tuple(self._foul_area_points)
         observations = tuple(
             (item.frame_index, item.frame_bgr.copy())
             for item in self.candidates
@@ -3461,7 +3590,12 @@ class TopViewProjectionWindow:
                 if target == "board":
                     report("rectifying_board", 20)
                     if cancel.is_set(): raise ReconstructionCancelled()
-                    image = render_board_projection_image(frame, calibration, (), 0.0, show_overlays=show_outlines)
+                    clean = [image for image in references[:3] if image.shape == frame.shape]
+                    background = np.median(clean, axis=0).astype(np.uint8) if clean else None
+                    image = render_board_evidence(
+                        frame, calibration, foul_area, outline, background=background,
+                        show_overlays=show_outlines,
+                    )
                     report("rendering", 90)
                     self._queue.put((generation, "board_result", image))
                 else:
@@ -3650,7 +3784,7 @@ class TopViewProjectionWindow:
         if target == "board":
             self._render_result("overhead")
         self.split_review_button.state(["!disabled"] if self._board_result is not None else ["disabled"])
-        if not error and target == "board" and self._board_result is not None:
+        if not error and target == "board" and self._board_result is not None and self._open_review_after_compute:
             self.window.after_idle(self._open_split_review)
     def _source_review_image(self) -> np.ndarray | None:
         candidate = self._current()
@@ -3697,54 +3831,10 @@ class TopViewProjectionWindow:
         self._open_split_review()
 
     def _open_split_review(self) -> None:
-        if self._closed or (self._overhead_result is None and self._board_result is None) or self._split_review_window is not None:
-            return
-        original = self._source_review_image()
-        if original is None:
-            self.status_var.set(self._text("Could not open the comparison: the source frame is unavailable.", "Nelze otevřít porovnání: zdrojový snímek není k dispozici."))
-            return
-        result = self._overhead_result.overhead_image if self.show_outlines_var.get() or self._overhead_result.clean_overhead_image is None else self._overhead_result.clean_overhead_image
-        review = tk.Toplevel(self.window)
-        self._split_review_window = review
-        review.title(self._text("Top-down projection review", "Kontrola projekce shora"))
-        review.configure(bg="#0b1118")
-        review.attributes("-fullscreen", True)
-        review.protocol("WM_DELETE_WINDOW", self._close_split_review)
-        review.bind("<KeyPress>", self._close_split_review)
-        review.bind("<Escape>", self._close_split_review)
-        review.rowconfigure(1, weight=1); review.columnconfigure(0, weight=1); review.columnconfigure(1, weight=1)
-        header = tk.Frame(review, bg="#111a24", padx=18, pady=12)
-        header.grid(row=0, column=0, columnspan=2, sticky="ew")
-        tk.Label(header, text=self._text("TOP-DOWN PROJECTION REVIEW", "KONTROLA PROJEKCE SHORA"), bg="#111a24", fg="#f2f6fa", font=("Segoe UI", 18, "bold")).pack(side="left")
-        status = self._overhead_result.verdict_status
-        badge = projection_verdict_text(status)
-        colour = "#ff6474" if status == "over" else "#70d6a5" if status == "clear" else "#f3c969"
-        tk.Label(header, text=badge, bg=colour, fg="#101820", padx=14, pady=4, font=("Segoe UI", 15, "bold")).pack(side="left", padx=(20, 8))
-        tk.Label(header, text=self._text(f"Confidence {self._overhead_result.fit_confidence:.0%}  •  Press any key to close", f"Spolehlivost {self._overhead_result.fit_confidence:.0%}  •  Stisknutím klávesy zavřete"), bg="#111a24", fg="#b8c5d2", font=("Segoe UI", 11)).pack(side="right")
-        left_frame = tk.Frame(review, bg="#0b1118", padx=12, pady=10); left_frame.grid(row=1, column=0, sticky="nsew")
-        right_frame = tk.Frame(review, bg="#0b1118", padx=12, pady=10); right_frame.grid(row=1, column=1, sticky="nsew")
-        tk.Label(left_frame, text=self._text("Original camera frame", "Původní snímek kamery"), bg="#0b1118", fg="#d8e2ed", font=("Segoe UI", 12, "bold")).pack(anchor="w", pady=(0, 5))
-        tk.Label(right_frame, text=self._text("Computed top-down view", "Vypočtený pohled shora"), bg="#0b1118", fg="#d8e2ed", font=("Segoe UI", 12, "bold")).pack(anchor="w", pady=(0, 5))
-        left_canvas = tk.Canvas(left_frame, bg="#05080c", highlightthickness=1, highlightbackground="#31404e")
-        right_canvas = tk.Canvas(right_frame, bg="#05080c", highlightthickness=1, highlightbackground="#31404e")
-        left_canvas.pack(fill="both", expand=True); right_canvas.pack(fill="both", expand=True)
-        self._split_review_photos = []
-        def render(_event=None) -> None:
-            holders = getattr(render, "holders", None)
-            if holders is None:
-                holders = [[], []]; render.holders = holders
-            self._fit_review_image(left_canvas, original, holders[0])
-            self._fit_review_image(right_canvas, result, holders[1])
-            self._split_review_photos = holders[0] + holders[1]
-        bind_resize_only(left_canvas, render); bind_resize_only(right_canvas, render)
-        review.after_idle(lambda: (review.focus_force(), render()))
-
-    def _open_split_review(self) -> None:
         """Open the final two-panel review before reconstruction completes."""
         if self._closed or self._split_review_window is not None:
             return
-        original = self._source_review_image()
-        if original is None:
+        if self._current() is None:
             self.status_var.set(self._text("Could not open the comparison: the source frame is unavailable.", "Zdrojový snímek není k dispozici."))
             return
         review = tk.Toplevel(self.window)
@@ -3759,7 +3849,7 @@ class TopViewProjectionWindow:
         header = tk.Frame(review, bg="#111a24", padx=18, pady=12)
         header.grid(row=0, column=0, columnspan=2, sticky="ew")
         tk.Label(header, text=self._text("TOP-DOWN PROJECTION REVIEW", "KONTROLA PROJEKCE SHORA"), bg="#111a24", fg="#f2f6fa", font=("Segoe UI", 18, "bold")).pack(side="left")
-        self._split_review_badge = tk.Label(header, text="COMPUTING", bg="#f3c969", fg="#101820", padx=14, pady=4, font=("Segoe UI", 13, "bold"))
+        self._split_review_badge = tk.Label(header, text=self._text("COMPUTING", "POČÍTÁM"), bg="#f3c969", fg="#101820", padx=14, pady=4, font=("Segoe UI", 13, "bold"))
         self._split_review_badge.pack(side="left", padx=(20, 8))
         self._split_review_detail = tk.Label(header, text=self._text("Original frame is ready; waiting for the computed projection.", "Původní snímek je připraven; čekám na projekci."), bg="#111a24", fg="#b8c5d2", font=("Segoe UI", 10))
         self._split_review_detail.pack(side="left", padx=(0, 12))
@@ -3775,7 +3865,9 @@ class TopViewProjectionWindow:
         right_canvas = tk.Canvas(right_frame, bg="#05080c", highlightthickness=1, highlightbackground="#31404e")
         left_canvas.pack(fill="both", expand=True); right_canvas.pack(fill="both", expand=True)
         self._split_review_photos = []
+        source_key = None
         def render(_event=None) -> None:
+            nonlocal source_key
             holders = getattr(render, "holders", None)
             if holders is None:
                 holders = [[], []]; render.holders = holders
@@ -3784,8 +3876,11 @@ class TopViewProjectionWindow:
                 result = self._split_review_reveal_image
             # Animation frames only replace the small computed raster. Avoid
             # repeatedly scaling the large authoritative camera image.
-            if _event is not None or not holders[0]:
-                self._fit_review_image(left_canvas, original, holders[0])
+            candidate = self._current()
+            key = (id(candidate.frame_bgr), self._state) if candidate is not None else None
+            if _event is not None or not holders[0] or key != source_key:
+                self._fit_review_image(left_canvas, self._source_review_image(), holders[0])
+                source_key = key
             self._fit_review_image(right_canvas, result, holders[1], self._text("Waiting for top-down board view...", "Čekám na pohled na prkno shora..."))
             self._split_review_photos = holders[0] + holders[1]
         self._split_review_render = render
@@ -3813,6 +3908,9 @@ class TopViewProjectionWindow:
             colour = self.palette["accent"]
             confidence = 1.0
             detail = self._text("Calibrated top-down board view", "Kalibrovaný pohled na prkno shora")
+        calibration = getattr(self, "calibration", None)
+        if calibration is not None and calibration.visible_board_only:
+            detail = self._text("Visible board and line · no cm scale", "Viditelná část prkna a čára · bez měřítka v cm")
         if _client_animations_enabled() and self._split_review_window is not None and automatic is not None:
             if self._split_review_stage_var is not None:
                 self._split_review_stage_var.set(self._text("Projection ready.", "Projekce je připravena."))
