@@ -209,10 +209,12 @@ class MainWindow:
         self.playback = PlaybackController(self.buffer, self.attempts)
         self.automatic_takeoff = AutomaticTakeoffMonitor(
             lambda event: self.event_queue.put(("automatic_takeoff_event", event)),
-            width=min(240, max(128, config.takeoff_assist.downscale_width)),
+            width=min(240, max(176, config.takeoff_assist.downscale_width)),
             cooldown_seconds=config.takeoff_assist.automatic_cooldown_seconds,
             warning_callback=lambda _message: self.event_queue.put(("automatic_takeoff_warning", "camera_moved")),
         )
+        self._automatic_capture_settings = None
+        self.capture.set_automatic_frame_listener(self._offer_automatic_frame)
         self.athlete_timer = AthleteTimerController(config.athlete_timer.duration_seconds)
         # A new judging session always starts at the first athlete's first
         # attempt.  The persisted selection remains available for explicit
@@ -1124,6 +1126,14 @@ class MainWindow:
         h, w = frame.shape[:2]
         return cv2.resize(frame, (max(1, int(w * scale)), max(1, int(h * scale))), interpolation=cv2.INTER_AREA)
 
+    def _offer_automatic_frame(self, frame: np.ndarray, timestamp_ns: int) -> bool:
+        settings = self._automatic_capture_settings
+        if settings is None:
+            return False
+        roi, foul_line = settings
+        self.automatic_takeoff.offer(frame, timestamp_ns, roi, foul_line, enabled=True)
+        return True
+
     def _tick(self) -> None:
         if self._closing: return
         tick_started = time.perf_counter()
@@ -1151,18 +1161,21 @@ class MainWindow:
             and self._takeoff_assist_entitled
             and self.playback.mode is PlaybackMode.LIVE
             and not self._system_paused
-            and not suspended
+            and not self._camera_starting
+            and self._board_calibration_wizard is None
             and live_frame is not None
             and not self._automatic_calibration_suspect
         )
         projection = self.config.top_view_projection
-        self.automatic_takeoff.offer(
-            live_frame, live_ts,
-            (self.config.display.board_roi_x, self.config.display.board_roi_y,
-             self.config.display.board_roi_width, self.config.display.board_roi_height),
-            projection.foul_line if len(projection.foul_line) == 2 else None,
-            enabled=automatic_enabled and len(projection.board_corners) == 4 and len(projection.foul_line) == 2,
-        ) if live_frame is not None else self.automatic_takeoff.reset()
+        if automatic_enabled and len(projection.board_corners) == 4 and len(projection.foul_line) == 2:
+            d = self.config.display
+            self._automatic_capture_settings = (
+                (d.board_roi_x, d.board_roi_y, d.board_roi_width, d.board_roi_height),
+                tuple(tuple(point) for point in projection.foul_line),
+            )
+        elif self._automatic_capture_settings is not None:
+            self._automatic_capture_settings = None
+            self.automatic_takeoff.reset()
         if not suspended and not minimized and live_frame is not None and live_index != self._last_live_index:
             self._last_live_index = live_index
             preview = self._preview_frame(live_frame)
@@ -3027,6 +3040,8 @@ class MainWindow:
         signature = self._top_view_camera_signature()
         stored = self._stored_top_view_calibration()
         previous = stored if calibration_matches(stored, signature, frame_size) else None
+        if previous is None:
+            self._automatic_calibration_suspect = True
         projection = self.config.top_view_projection
         previous_foul_area = projection.foul_area if previous is not None else ()
         d = self.config.display
@@ -3053,7 +3068,9 @@ class MainWindow:
         projection.foul_area = [list(point) for point in foul_area]
         self._save_top_view_calibration(calibration)
         d = self.config.display
-        x, y, width, height = board_search_roi(calibration.board_corners, margin_ratio=0.0)
+        points = np.asarray((*calibration.board_corners, *foul_area))
+        (left, top), (right, bottom) = points.min(axis=0), points.max(axis=0)
+        x, y, width, height = board_search_roi(((left, top), (right, top), (right, bottom), (left, bottom)))
         d.board_roi_x, d.board_roi_y = x, y
         d.board_roi_width, d.board_roi_height = width, height
         d.board_roi_enabled = True
@@ -3688,6 +3705,7 @@ class MainWindow:
         """Pin the detected instant without interrupting the live preview."""
         if (
             self._closing or self._system_paused or self.playback.mode is not PlaybackMode.LIVE
+            or self._board_calibration_wizard is not None
             or not self.config.takeoff_assist.automatic_monitor_enabled
             or not self._takeoff_assist_entitled
         ):
@@ -3708,6 +3726,7 @@ class MainWindow:
             competitor_attempt_number=assignment.attempt_number if assignment else 0,
             competition_phase=assignment.phase if assignment else "qualification",
             quality_warning=warning,
+            select=False,
         )
         if attempt is None:
             self._show_message(f"⚠ {self._t('assist.automatic.pin_failed')}", 8, NoticeSeverity.WARNING)
@@ -3761,6 +3780,7 @@ class MainWindow:
                         advisory = replace(
                             advisory, status=AdvisoryStatus.REVIEW,
                             reason="Automatic analysis exceeded its time limit; judge the original replay.",
+                            reason_key="",
                         )
                     packet_index = max(0, min(len(packets) - 1, advisory.frame_index))
                     mapped = self.attempts.frame_index_at_timestamp(attempt_id, packets[packet_index].timestamp_ns)
@@ -3778,11 +3798,15 @@ class MainWindow:
 
     def _handle_automatic_takeoff_result(self, attempt_id: int, advisory: AutomaticAdvisory) -> None:
         self._automatic_analysis_ids.discard(attempt_id)
+        if self.attempts.get_attempt(attempt_id) is None:
+            return
         self.attempts.set_automatic_advisory(
             attempt_id, advisory.status.value, advisory.confidence, advisory.frame_index,
             advisory.signed_clearance_cm, advisory.uncertainty_cm, advisory.reason,
             advisory.engine, advisory.elapsed_ms,
         )
+        if self.playback.mode is not PlaybackMode.LIVE and self.playback.attempt_id != attempt_id:
+            return
         symbols = {AdvisoryStatus.VALID: "✓", AdvisoryStatus.FOUL: "✕", AdvisoryStatus.REVIEW: "⚠"}
         labels = {
             AdvisoryStatus.VALID: self._t("assist.automatic.valid"),
@@ -3790,12 +3814,15 @@ class MainWindow:
             AdvisoryStatus.REVIEW: self._t("assist.automatic.review"),
         }
         colors = {AdvisoryStatus.VALID: self.palette["live"], AdvisoryStatus.FOUL: self.palette["danger"], AdvisoryStatus.REVIEW: self.palette["warning"]}
-        label = f"{symbols[advisory.status]} ASSIST: {labels[advisory.status]} · {advisory.confidence:.0%}"
+        label = f"{symbols[advisory.status]} ASSIST: {labels[advisory.status]}"
+        if advisory.confidence:
+            label += f" · {advisory.confidence:.0%}"
         self.replay_canvas.set_advisory(label, colors[advisory.status], persistent_border=True, border_width=8)
         if self.live_canvas.winfo_exists():
             self.live_canvas.set_advisory(label, colors[advisory.status], persistent_border=True, border_width=8)
         severity = NoticeSeverity.SUCCESS if advisory.status is AdvisoryStatus.VALID else NoticeSeverity.WARNING
-        self._show_message(f"{label} — {advisory.reason}", 10, severity)
+        reason = self._t(advisory.reason_key) if advisory.reason_key else advisory.reason
+        self._show_message(f"{label} — {reason}", 10, severity)
         if advisory.status is AdvisoryStatus.FOUL and self.config.takeoff_assist.automatic_foul_sound:
             self._play_foul_signal()
         action = self.config.takeoff_assist.automatic_post_action
@@ -3878,9 +3905,8 @@ class MainWindow:
                             after_seconds=a.analysis_seconds_after_freeze,
                             target_width=a.downscale_width,
                             foul_area=foul_area,
-                            candidate=candidate,
+                            candidate=replace(candidate, frame_index=selected_index),
                         )
-                        advisory = replace(advisory, frame_index=selected_index)
                         self.event_queue.put(("automatic_takeoff_result", (attempt_id, advisory)))
                 else:
                     self.event_queue.put(("takeoff_failed", (attempt_id, "Take-off Assist failed: no clear local motion peak was found.")))
@@ -4292,7 +4318,11 @@ class MainWindow:
             new_config.competition.event_export_enabled = False
             new_config.competition.auto_save_evidence = False
             new_config.display.show_decision_controls = False
-        camera_changed = new_config.camera != self.config.camera or new_config.buffer != self.config.buffer
+        input_changed = new_config.camera != self.config.camera
+        camera_changed = input_changed or new_config.buffer != self.config.buffer
+        if input_changed:
+            self._startup_calibration_opened = False
+            self._automatic_calibration_suspect = True
         language_changed = new_config.general.language != self.config.general.language
         timer_duration_changed = new_config.athlete_timer.duration_seconds != self.config.athlete_timer.duration_seconds
         if self._persistent_camera_source_type is not None and new_config.camera.source_type != self.config.camera.source_type:
@@ -4305,7 +4335,7 @@ class MainWindow:
             self._update_athlete_timer_display()
         self.attempts.config = new_config.attempts
         self.attempts.export_config = new_config.export
-        self.automatic_takeoff.width = min(240, max(128, new_config.takeoff_assist.downscale_width))
+        self.automatic_takeoff.width = min(240, max(176, new_config.takeoff_assist.downscale_width))
         self.automatic_takeoff.cooldown_seconds = new_config.takeoff_assist.automatic_cooldown_seconds
         if not new_config.takeoff_assist.automatic_monitor_enabled:
             self.automatic_takeoff.reset()
@@ -4930,6 +4960,7 @@ class MainWindow:
             return
         self._shutdown_retention_plan = retention
         self._closing = True; self._cancel_scheduled_review()
+        self._automatic_capture_settings = None
         if self._top_view_loading_cancel is not None:
             self._top_view_loading_cancel.set()
         if self._top_view_loading_dialog is not None:

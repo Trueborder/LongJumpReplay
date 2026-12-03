@@ -79,6 +79,7 @@ def validate(manifest_path: Path) -> dict[str, object]:
                 before_seconds=float(case.get("before_seconds", .7)),
                 after_seconds=float(case.get("after_seconds", .32)),
                 target_width=int(case.get("target_width", 192)),
+                foul_area=case.get("foul_area", ()),
             )
             actual = int(advisory.frame_index)
             actual_advisory = advisory.status.value

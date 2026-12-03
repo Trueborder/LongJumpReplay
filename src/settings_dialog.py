@@ -1311,7 +1311,7 @@ class SettingsDialog(tk.Toplevel):
         self._row(f, r, "Temporary video codec", "Kodek dočasného videa", self._vars["temp_codec"], impact="high"); r += 1
         self._row(f, r, "Export video codec", "Kodek exportovaného videa", self._vars["export_codec"], impact="high"); r += 1
         self._row(f, r, "JPEG encoder queue size", "Velikost fronty JPEG enkodéru", self._vars["queue_size"], impact="medium"); r += 1
-        self._row(f, r, "Store every Nth frame", "Ukládat každý N-tý snímek", self._vars["store_nth"], desc_en="Values above 1 reduce evidence temporal resolution.", desc_cs="Hodnoty nad 1 snižují časové rozlišení důkazu.", impact="very_high")
+        self._row(f, r, "Store every Nth frame", "Ukládat každý N-tý snímek", self._vars["store_nth"], desc_en="Values above 1 reduce evidence temporal resolution. While automatic advice is active, it keeps at least 30 fps when the source allows it.", desc_cs="Hodnoty nad 1 snižují časové rozlišení důkazu. Zapnuté automatické doporučení ukládá nejméně 30 sn./s, pokud to zdroj umožňuje.", impact="very_high")
 
     def _change_hotkey(self) -> None:
         if not self.hotkey_tree or not self.hotkey_tree.selection():

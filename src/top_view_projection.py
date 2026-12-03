@@ -18,6 +18,7 @@ from PIL import Image, ImageTk
 
 from .exporter import decode_packet
 from .models import FramePacket
+from .board_geometry import detect_partial_board
 from .motion_segmentation import foreground_motion_mask
 from .shoe_reconstruction import (
     ReconstructionCancelled,
@@ -353,11 +354,14 @@ def corrected_projection_calibration(calibration: ProjectionCalibration, frame_s
     return replace(calibration, board_corners=tuple(map(tuple, board.tolist())), foul_line=tuple(map(tuple, foul.tolist())), camera_profile=None)
 
 
-def detect_board_corners(frame: np.ndarray, roi: Sequence[float] | None = None) -> tuple[tuple[float, float], ...] | None:
+def detect_board_corners(frame: np.ndarray, roi: Sequence[float] | None = None, *, allow_partial: bool = True) -> tuple[tuple[float, float], ...] | None:
     """Find a light board using colour context, geometry and its dark strip."""
     started = time.perf_counter()
     if frame is None or frame.size == 0:
         return None
+    partial = detect_partial_board(frame, roi) if allow_partial else None
+    if partial is not None:
+        return tuple(tuple(map(float, point)) for point in order_board_corners(partial[0]))
     height, width = frame.shape[:2]
     crop = frame
     ox = oy = 0
@@ -484,10 +488,18 @@ def detect_board_corners(frame: np.ndarray, roi: Sequence[float] | None = None) 
 def detect_foul_line(
     frame: np.ndarray,
     board_points_px: Sequence[Sequence[float]],
+    *,
+    allow_partial: bool = True,
 ) -> tuple[tuple[float, float], tuple[float, float]] | None:
     """Locate a dark, well-supported internal strip parallel to the long edges."""
     started = time.perf_counter()
     board = order_board_corners(board_points_px)
+    if allow_partial:
+        partial = detect_partial_board(frame)
+        if partial is not None:
+            found = order_board_corners(partial[0])
+            if np.max(np.linalg.norm(found - board, axis=1)) <= min(frame.shape[:2]) * .025:
+                return foul_line_from_area_px(partial[1], board)
     horizontal_length = (np.linalg.norm(board[1] - board[0]) + np.linalg.norm(board[2] - board[3])) / 2.0
     vertical_length = (np.linalg.norm(board[2] - board[1]) + np.linalg.norm(board[3] - board[0])) / 2.0
     output_width, output_height = 720, 204

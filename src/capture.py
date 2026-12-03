@@ -109,6 +109,7 @@ class SyntheticSource:
 class OpenCVCameraSource:
     def __init__(self, config: CameraConfig) -> None:
         self.config = config
+        self.fps = config.fps
         self.cap: cv2.VideoCapture | None = None
         self.description = f"Camera {config.device_index}"
         self._lock = Lock()
@@ -131,6 +132,8 @@ class OpenCVCameraSource:
             self.cap = cap
         width, height = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
         fps = float(cap.get(cv2.CAP_PROP_FPS))
+        if fps > 0:
+            self.fps = fps
         backend = cap.getBackendName() if hasattr(cap, "getBackendName") else self.config.backend
         self.description = f"Camera {self.config.device_index} · {width}×{height} · reported {fps:.1f} fps · {backend}"
 
@@ -282,7 +285,7 @@ class VideoFileSource:
         self.path, self.loop = Path(path), loop
         self.cap: cv2.VideoCapture | None = None
         self.description = f"File {self.path.name}"
-        self._fps = 30.0
+        self.fps = 30.0
         self._next_deadline = 0.0
         self._closed = Event()
 
@@ -293,14 +296,15 @@ class VideoFileSource:
         if not self.cap.isOpened():
             raise RuntimeError(f"Could not open video: {self.path}")
         fps = float(self.cap.get(cv2.CAP_PROP_FPS))
-        self._fps = fps if fps > 0 else 30.0
+        self.fps = fps if fps > 0 else 30.0
         self._next_deadline = time.perf_counter()
         self._closed.clear()
         width, height = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-        self.description = f"File {self.path.name} · {width}×{height} · {self._fps:.1f} fps"
+        self.description = f"File {self.path.name} · {width}×{height} · {self.fps:.1f} fps"
 
     def read(self) -> tuple[bool, np.ndarray | None]:
-        if self.cap is None or self._closed.is_set():
+        cap = self.cap
+        if cap is None or self._closed.is_set():
             return False, None
         now = time.perf_counter()
         if now < self._next_deadline:
@@ -309,13 +313,29 @@ class VideoFileSource:
             self._next_deadline = now
         if self._closed.is_set():
             return False, None
-        self._next_deadline += 1.0 / self._fps
-        ok, frame = self.cap.read()
+        self._next_deadline += 1.0 / self.fps
+        ok, frame = cap.read()
         if ok:
             return True, frame
+        # A corrupt packet can advance the decoder without producing an image.
+        # Try to recover within this read before treating it as the end of file.
+        deadline = time.perf_counter() + .75
+        position = cap.get(cv2.CAP_PROP_POS_FRAMES)
+        for _ in range(512):
+            if self._closed.is_set() or time.perf_counter() >= deadline:
+                break
+            ok, frame = cap.read()
+            if ok:
+                return True, frame
+            advanced = cap.get(cv2.CAP_PROP_POS_FRAMES)
+            if advanced <= position:
+                break
+            position = advanced
+        if self._closed.is_set():
+            return False, None
         if self.loop:
-            self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-            return self.cap.read()
+            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+            return cap.read()
         return False, None
 
     def close(self) -> None:
@@ -330,6 +350,7 @@ class CaptureEngine:
         self.camera_config, self.buffer_config, self.ring_buffer = camera_config, buffer_config, ring_buffer
         self.buffer_enabled = bool(buffer_enabled)
         self._packet_listener: Callable[[FramePacket], None] | None = None
+        self._automatic_frame_listener: Callable[[np.ndarray, int], bool] | None = None
         self.latest = LatestFrameStore()
         self._raw_queue: Queue[tuple[int, int, int, np.ndarray]] = Queue(maxsize=buffer_config.encoder_queue_size)
         self._stop_event = Event()
@@ -353,6 +374,9 @@ class CaptureEngine:
 
     def set_packet_listener(self, listener: Callable[[FramePacket], None] | None) -> None:
         self._packet_listener = listener
+
+    def set_automatic_frame_listener(self, listener: Callable[[np.ndarray, int], bool]) -> None:
+        self._automatic_frame_listener = listener
 
     def _make_source(self) -> VideoSource:
         if self.camera_config.source_type == "synthetic":
@@ -424,6 +448,8 @@ class CaptureEngine:
                 self._current_source = source
             try:
                 source.open()
+                source_fps = getattr(source, "fps", self.camera_config.fps)
+                automatic_cadence = max(1, int(source_fps / 30))
                 with self._stats_lock:
                     self._source_description, self._last_error = source.description, ""
                 self._logger.info("camera_opened", extra={"event_data": {"event": "camera_opened", "source": source.description}})
@@ -447,11 +473,14 @@ class CaptureEngine:
                     with self._stats_lock:
                         self._captured_frames += 1
                         self._capture_fps = self._rolling_fps(self._capture_times, time.perf_counter())
-                    # Frames excluded by the configured retention cadence are
-                    # never destined for evidence or replay storage. Filter
-                    # them before queue allocation/locking so the encoder
-                    # worker and queue only see frames they can actually keep.
-                    if capture_index % self.buffer_config.store_every_nth_frame == 0:
+                    listener = self._automatic_frame_listener
+                    auto_enabled = listener is not None and listener(frame, timestamp_ns)
+                    cadence = self.buffer_config.store_every_nth_frame
+                    if auto_enabled:
+                        # At slow source rates even one skipped frame can hide
+                        # the plant. Keep enough original frames for advice.
+                        cadence = min(cadence, automatic_cadence)
+                    if capture_index % cadence == 0:
                         item = (capture_index, timestamp_ns, wall_time_ns, frame)
                         try:
                             self._raw_queue.put_nowait(item)

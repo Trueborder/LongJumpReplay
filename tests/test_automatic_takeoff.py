@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import time
 
+import cv2
 import numpy as np
 
 from src import automatic_takeoff as module
-from src.automatic_takeoff import AdvisoryStatus, AutomaticTakeoffMonitor, analyse_attempt, shoe_foul_area_overlap
+from src.automatic_takeoff import AdvisoryStatus, AutomaticTakeoffMonitor, analyse_attempt
 from src.models import FramePacket
 from src.takeoff_assist import TakeoffCandidate
 from src.top_view_projection import FootEstimate, ProjectionCalibration, ProjectionMeasurement
@@ -46,127 +47,74 @@ def test_temporal_consensus_can_advise_foul(monkeypatch) -> None:
     assert result.signed_clearance_cm is not None and result.signed_clearance_cm < 0
 
 
-def test_selected_foul_area_is_order_independent() -> None:
-    shoe = ((30, 40), (55, 40), (55, 60), (30, 60))
-    ordered = ((.50, .30), (.80, .30), (.80, .70), (.50, .70))
-    shuffled = (ordered[2], ordered[0], ordered[3], ordered[1])
-    ordered_overlap = shoe_foul_area_overlap(shoe, ordered, (100, 100))
-    shuffled_overlap = shoe_foul_area_overlap(shoe, shuffled, (100, 100))
-    assert ordered_overlap[0] > 0
-    assert shuffled_overlap == ordered_overlap
-
-
-def test_selected_foul_area_contact_advises_foul(monkeypatch) -> None:
-    _install_detection_stubs(monkeypatch, [_measurement(2.0), _measurement(2.0), _measurement(2.0)])
-    foul_area = ((.50, .30), (.80, .30), (.80, .70), (.50, .70))
-    result = analyse_attempt(
-        _packets(), 80_000_000, (.1, .1, .8, .8), _calibration(), foul_area=foul_area,
+def _analyse_shoe(monkeypatch, changes, *, candidate=None, reverse_area=False):
+    packets = _packets(25)
+    background = np.full((120, 200, 3), (55, 85, 145), np.uint8)
+    background[18:103, 30:136] = (220, 220, 205)
+    background[18:103, 136:158] = (51, 53, 56)
+    frames = [background.copy() for _ in packets]
+    for index, change in changes.items():
+        change(frames[index])
+    monkeypatch.setattr(module, "decode_packet", lambda packet: frames[packet.seq])
+    calibration = ProjectionCalibration(
+        ((.15, .15), (.68, .15), (.68, .85), (.15, .85)),
+        ((.68, .15), (.68, .85)),
     )
+    area = ((.68, .15), (.79, .15), (.79, .85), (.68, .85))
+    if reverse_area:
+        area = (area[2], area[0], area[3], area[1])
+    return analyse_attempt(
+        packets, packets[12].timestamp_ns, (0, 0, 1, 1), calibration,
+        before_seconds=.28, after_seconds=.2, foul_area=area, candidate=candidate,
+    )
+
+
+def _shoe(toe):
+    def draw(frame):
+        cv2.ellipse(frame, (toe - 23, 57), (23, 10), 0, 0, 360, (44, 192, 230), cv2.FILLED)
+    return draw
+
+
+def test_foul_area_confirms_shoe_contact_across_adjacent_frames(monkeypatch) -> None:
+    result = _analyse_shoe(monkeypatch, {12: _shoe(149), 13: _shoe(149)}, reverse_area=True)
     assert result.status is AdvisoryStatus.FOUL
-    assert result.engine == "foul-area-contact-v2"
-    assert "selected foul area" in result.reason
+    assert result.frame_index == 12
 
 
-def test_visible_area_contact_is_not_vetoed_by_low_timing_confidence(monkeypatch) -> None:
-    _install_detection_stubs(monkeypatch, [_measurement(2.0), _measurement(2.0), _measurement(2.0)])
-    monkeypatch.setattr(
-        module,
-        "detect_takeoff_candidate",
-        lambda *_args, **_kwargs: TakeoffCandidate(2, .41, 1.0, 0, 160_000_000, (1, 2, 3)),
-    )
-    foul_area = ((.50, .30), (.80, .30), (.80, .70), (.50, .70))
-    result = analyse_attempt(
-        _packets(), 80_000_000, (.1, .1, .8, .8), _calibration(), foul_area=foul_area,
-    )
-    assert result.status is AdvisoryStatus.FOUL
-    assert result.confidence >= .62
-    assert result.frame_index == 2
+def test_valid_shoe_does_not_inherit_the_dark_strip(monkeypatch) -> None:
+    def damaged(frame):
+        _shoe(125)(frame)
+        frame[21:101, 135:143] = (225, 225, 225)
+
+    result = _analyse_shoe(monkeypatch, {12: damaged, 13: damaged})
+    assert result.status is AdvisoryStatus.VALID
+    assert result.frame_index == 12
 
 
-def test_foul_area_intrusion_can_classify_without_motion_peak_candidate(monkeypatch) -> None:
-    packets = _packets(20)
-    target_index = 12
-    background = np.full((100, 100, 3), 100, np.uint8)
-    contact = background.copy()
-    contact[38:64, 54:78] = (0, 220, 40)
-    monkeypatch.setattr(module, "detect_takeoff_candidate", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(
-        module,
-        "decode_packet",
-        lambda packet: (contact if 11 <= packet.seq <= 15 else background).copy(),
-    )
-    foul_area = ((.50, .30), (.80, .30), (.80, .70), (.50, .70))
-    result = analyse_attempt(
-        packets, packets[target_index].timestamp_ns, (.1, .1, .8, .8), _calibration(),
-        foul_area=foul_area,
-    )
-    assert result.status is AdvisoryStatus.FOUL
-    assert result.engine == "foul-area-intrusion-v3"
-    assert result.frame_index == target_index
+def test_empty_strip_shadow_or_single_codec_fragment_requires_review(monkeypatch) -> None:
+    def shadow(frame):
+        frame[34:71, 45:166] //= 2
+
+    for changes in ({}, {12: shadow, 13: shadow}, {12: _shoe(149)}):
+        result = _analyse_shoe(monkeypatch, changes)
+        assert result.status is AdvisoryStatus.REVIEW
+        assert result.frame_index == 12
 
 
-def test_later_intrusion_does_not_replace_original_key_frame(monkeypatch) -> None:
-    packets = _packets(20)
-    target_index = 12
-    background = np.full((100, 100, 3), 100, np.uint8)
-    later_contact = background.copy()
-    later_contact[38:64, 54:78] = (0, 220, 40)
-    monkeypatch.setattr(module, "detect_takeoff_candidate", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(
-        module,
-        "decode_packet",
-        lambda packet: (later_contact if packet.seq == 14 else background).copy(),
-    )
-    foul_area = ((.50, .30), (.80, .30), (.80, .70), (.50, .70))
-    result = analyse_attempt(
-        packets, packets[target_index].timestamp_ns, (.1, .1, .8, .8), _calibration(),
-        foul_area=foul_area,
+def test_advisory_can_select_earlier_visible_plant_for_late_event(monkeypatch) -> None:
+    result = _analyse_shoe(monkeypatch, {9: _shoe(125), 10: _shoe(125)})
+    assert result.status is AdvisoryStatus.VALID
+    assert result.frame_index == 9
+
+
+def test_manual_assist_keeps_chosen_frame_and_ignores_later_crossing(monkeypatch) -> None:
+    candidate = TakeoffCandidate(12, .41, 1.0, 0, 800_000_000, (11, 12, 14))
+    result = _analyse_shoe(
+        monkeypatch, {11: _shoe(125), 12: _shoe(125), 14: _shoe(149), 15: _shoe(149)},
+        candidate=candidate,
     )
     assert result.status is AdvisoryStatus.VALID
-    assert result.frame_index == target_index
-    assert result.engine == "foul-area-clear-v1"
-
-
-def test_foul_area_intrusion_rejects_neutral_shadow() -> None:
-    background = np.full((100, 100, 3), 180, np.uint8)
-    shadow = background.copy()
-    shadow[35:70, 50:82] = 125
-    foul_area = ((.50, .30), (.80, .30), (.80, .70), (.50, .70))
-    ratio, confidence = module.foul_area_intrusion(shadow, [background], foul_area)
-    assert confidence == 0.0
-    assert ratio < .008
-
-
-def test_selected_foul_area_replaces_line_based_foul(monkeypatch) -> None:
-    _install_detection_stubs(monkeypatch, [_measurement(-2.0), _measurement(-2.0), _measurement(-2.0)])
-    foul_area = ((.70, .70), (.90, .70), (.90, .90), (.70, .90))
-    result = analyse_attempt(
-        _packets(), 80_000_000, (.1, .1, .8, .8), _calibration(), foul_area=foul_area,
-    )
-    assert result.status is AdvisoryStatus.VALID
-    assert result.engine == "foul-area-clear-v1"
-
-
-def test_clear_selected_foul_area_is_valid_without_motion_peak_candidate(monkeypatch) -> None:
-    packets = _packets(20)
-    target_index = 12
-    background = np.full((100, 100, 3), 100, np.uint8)
-    shoe_outside = background.copy()
-    shoe_outside[38:64, 12:36] = (0, 220, 40)
-    monkeypatch.setattr(module, "detect_takeoff_candidate", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(
-        module,
-        "decode_packet",
-        lambda packet: (shoe_outside if packet.seq == target_index else background).copy(),
-    )
-    foul_area = ((.50, .30), (.80, .30), (.80, .70), (.50, .70))
-    result = analyse_attempt(
-        packets, packets[target_index].timestamp_ns, (.1, .1, .8, .8), _calibration(),
-        foul_area=foul_area,
-    )
-    assert result.status is AdvisoryStatus.VALID
-    assert result.engine == "foul-area-clear-v1"
-    assert result.frame_index == target_index
+    assert result.frame_index == 12
 
 
 def test_uncertain_edge_is_review(monkeypatch) -> None:

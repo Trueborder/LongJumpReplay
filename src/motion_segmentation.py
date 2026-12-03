@@ -6,6 +6,20 @@ import cv2
 import numpy as np
 
 
+def shoe_foreground_mask(current: np.ndarray, background: np.ndarray) -> np.ndarray:
+    """Keep local appearance changes after excluding shadow and exposure changes."""
+    current = cv2.GaussianBlur(current, (3, 3), 0).astype(np.float32)
+    background = cv2.GaussianBlur(background, (3, 3), 0).astype(np.float32)
+    ratios = (current + 12.0) / (background + 12.0)
+    low, high = ratios.min(axis=2), ratios.max(axis=2)
+    # A cast shadow scales all channels approximately together, with some
+    # allowance for the blue cast of outdoor shade. Very dark material and
+    # colour changes can still occlude both a white board and a black strip.
+    illumination = (low > .33) & (high < 1.26) & (high - low < .22)
+    changed = (np.max(np.abs(current - background), axis=2) >= 23) & ~illumination
+    return cv2.morphologyEx(changed.astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+
+
 def shadow_like_mask(current_bgr: np.ndarray, background_bgr: np.ndarray) -> np.ndarray:
     """Identify illumination-only darkening while preserving hard object edges."""
     current_hsv = cv2.cvtColor(current_bgr, cv2.COLOR_BGR2HSV)

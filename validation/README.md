@@ -3,7 +3,7 @@
 The repository contains the runner and manifest format, not private competition video.
 Create a versioned directory outside Git, copy `manifest.example.json`, and reference
 real, consented clips with stable expected take-off frame and verdict annotations. Schema
-2 records the board and foul-line calibration, expected advisory, shoe visibility, accepted
+2 records the board and foul-line calibration, optional four-point `foul_area`, expected advisory, shoe visibility, accepted
 frame tolerance, and processing width. Schema 1 remains readable for older frame-only
 datasets. Run `py -3 tools/detection_validation.py <manifest>` before changing detection.
 

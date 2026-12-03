@@ -106,6 +106,8 @@ class AttemptManager:
         competitor_attempt_number: int = 0,
         quality_warning: str = "",
         competition_phase: str = "qualification",
+        *,
+        select: bool | None = None,
     ) -> AttemptSession | None:
         newest = self.ring_buffer.newest()
         if newest is None:
@@ -116,9 +118,11 @@ class AttemptManager:
         if not packets:
             packets = [newest]
         now = time.time()
+        select_new = self.config.auto_select_new if select is None else select
         with self._lock:
-            for attempt in self._attempts:
-                attempt.selected = False
+            if select is not False:
+                for attempt in self._attempts:
+                    attempt.selected = False
             freeze_index = min(range(len(packets)), key=lambda i: abs(packets[i].timestamp_ns - freeze_ns))
             attempt = AttemptSession(
                 attempt_id=self._next_id,
@@ -136,7 +140,7 @@ class AttemptManager:
                 height=packets[0].height,
                 media_start_timestamp_ns=packets[0].timestamp_ns,
                 media_end_timestamp_ns=packets[-1].timestamp_ns,
-                selected=self.config.auto_select_new,
+                selected=select_new,
                 competitor_group=competitor_group,
                 competitor_number=competitor_number,
                 competitor_attempt_number=competitor_attempt_number,

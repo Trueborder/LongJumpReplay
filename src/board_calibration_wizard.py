@@ -10,6 +10,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageTk
 
+from .board_geometry import curved_foul_outline, detect_partial_board
 from .i18n import Translator
 from .theme import bind_resize_only, configure_popup
 from .top_view_projection import (
@@ -18,6 +19,7 @@ from .top_view_projection import (
     detect_board_corners,
     detect_foul_line,
     foul_line_from_area_px,
+    order_board_corners,
 )
 
 
@@ -110,7 +112,9 @@ class BoardCalibrationWizard:
         footer.grid(row=2, column=0, sticky="ew")
         footer.columnconfigure(0, weight=1)
         self.status_var = tk.StringVar(value="")
-        ttk.Label(footer, textvariable=self.status_var, style="Status.TLabel").grid(row=0, column=0, sticky="w", pady=(0, 8))
+        ttk.Label(footer, textvariable=self.status_var, style="Status.TLabel", wraplength=265).grid(
+            row=0, column=0, sticky="w", pady=(0, 8),
+        )
         self.progress = ttk.Progressbar(footer, mode="indeterminate", length=260, style="Modal.Horizontal.TProgressbar")
         self.progress.grid(row=1, column=0, sticky="w")
         self.progress.grid_remove()
@@ -161,9 +165,17 @@ class BoardCalibrationWizard:
 
         def worker() -> None:
             try:
-                board = detect_board_corners(frame, roi)
-                foul = detect_foul_line(frame, board) if board is not None else None
-                payload: object = (board, foul)
+                partial = detect_partial_board(frame, roi)
+                if partial is not None:
+                    board, band = map(order_board_corners, partial)
+                else:
+                    board = detect_board_corners(frame, roi, allow_partial=False)
+                    line = detect_foul_line(frame, board, allow_partial=False) if board is not None else None
+                    band = None if line is None else (
+                        np.asarray(foul_band_from_line(line, (frame.shape[1], frame.shape[0])))
+                        * (frame.shape[1], frame.shape[0])
+                    )
+                payload: object = (board, band, partial is not None)
             except (ValueError, cv2.error) as error:
                 payload = error
             self._detect_queue.put((generation, payload))
@@ -185,20 +197,19 @@ class BoardCalibrationWizard:
                     self.status_var.set(self.t("calibration.board_not_found"))
                     self._render()
                     continue
-                board, foul = payload
+                board, band, partial = payload
                 if board is None:
                     self._safe_guess()
                     self.status_var.set(self.t("calibration.board_not_found"))
                 else:
                     self.board = [tuple(map(float, point)) for point in board]
-                    if foul is None:
+                    if band is None:
                         self._guess_foul_band()
                         self.status_var.set(self.t("calibration.foul_not_found"))
                     else:
-                        normalized = foul_band_from_line(foul, self.frame_size)
-                        scale = np.asarray(self.frame_size, np.float32)
-                        self.foul_area = [tuple(map(float, point)) for point in np.asarray(normalized, np.float32) * scale]
-                        self.status_var.set(self.t("calibration.adjust_points"))
+                        self.foul_area = [tuple(map(float, point)) for point in band]
+                        key = "calibration.partial_detected" if partial else "calibration.adjust_points"
+                        self.status_var.set(self.t(key))
                 self._render()
         except Empty:
             pass
@@ -289,7 +300,11 @@ class BoardCalibrationWizard:
         for layer, points, colour in (("board", self.board, "#f5bd4f"), ("foul", self.foul_area, "#ff6675")):
             if len(points) != 4:
                 continue
-            coords = [value for point in points for value in self._frame_to_canvas(point)]
+            outline = points
+            if preview and layer == "foul":
+                line = foul_line_from_area_px(points, self.board)
+                outline = curved_foul_outline(self.frame, np.asarray(points, np.float32), np.asarray(line, np.float32))
+            coords = [value for point in outline for value in self._frame_to_canvas(point)]
             self.canvas.create_polygon(*coords, outline=colour, fill="", width=1 if preview else 2)
             if not preview:
                 for index, point in enumerate(points):
@@ -350,8 +365,8 @@ class BoardCalibrationWizard:
             )
             calibration = create_projection_calibration(self.board, foul_line, self.frame_size, self.camera_signature, self.previous)
         except (ValueError, cv2.error):
-            self.status_var.set(self.t("calibration.invalid"))
             self.edit()
+            self.status_var.set(self.t("calibration.invalid"))
             return
         normalized_band = np.asarray(self.foul_area, np.float32) / np.asarray(self.frame_size, np.float32)
         self.on_confirm(calibration, tuple((float(x), float(y)) for x, y in normalized_band))
