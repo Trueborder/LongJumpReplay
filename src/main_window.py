@@ -267,6 +267,7 @@ class MainWindow:
         self._projection_postroll_job: str | None = None
         self._projection_motion_offset: int | None = None
         self._projection_played: tuple[int, int] | None = None
+        self._projection_navigation_attempt_id: int | None = None
         self._manual_takeoff_scan_id: int | None = None
         self._projection_revision = 0
         self._projection_painted = None
@@ -1300,15 +1301,8 @@ class MainWindow:
             self._camera_retrying = False
 
         if not suspended and not minimized and self.playback.mode is not PlaybackMode.LIVE:
-            key = self._playback_key()
-            if key != self._last_replay_key:
-                media = self.playback.displayed_frame()
-                if media.frame_bgr is not None:
-                    self.replay_canvas.set_frame(self._preview_frame(media.frame_bgr))
-                    self._displayed_bgr = media.frame_bgr
-                    self._displayed_timestamp_ns = media.timestamp_ns
-                    self._update_auxiliary_views()
-                self._last_replay_key = key
+            if self._paint_frozen_replay() and self.playback.mode is PlaybackMode.ATTEMPT:
+                self._refresh_projection_preview()
 
         if not suspended and not minimized:
             self._refresh_video_feedback(media_active)
@@ -1327,6 +1321,20 @@ class MainWindow:
                 self._last_attempts_refresh = now
         self._telemetry.record_ui_tick(time.perf_counter() - tick_started)
         self._schedule_tick(media_active and not minimized and not suspended)
+
+    def _paint_frozen_replay(self) -> bool:
+        key = self._playback_key()
+        previous = self._last_replay_key
+        if key == previous:
+            return False
+        media = self.playback.displayed_frame()
+        if media.frame_bgr is not None:
+            self.replay_canvas.set_frame(self._preview_frame(media.frame_bgr))
+            self._displayed_bgr = media.frame_bgr
+            self._displayed_timestamp_ns = media.timestamp_ns
+            self._update_auxiliary_views()
+        self._last_replay_key = key
+        return previous is None or key[:3] != previous[:3]
 
     def _refresh_video_feedback(self, media_active: bool) -> None:
         if media_active:
@@ -2127,6 +2135,7 @@ class MainWindow:
 
     def _open_attempt_from_board(self, attempt_id: int) -> None:
         if self.playback.select_attempt(attempt_id):
+            self._interrupt_projection_for_navigation()
             self._seek_deferred_frame(attempt_id)
             self._selected_action_attempt_id = attempt_id
             self._last_replay_key = None; self.timeline.detail_center_ns = None; self._clear_assist_warning(); self._refresh_attempts()
@@ -2465,7 +2474,7 @@ class MainWindow:
                 self._refresh_projection_preview(int(payload))
             elif event == "attempt_ready":
                 self._show_message(self._t("message.attempt_ready", attempt=int(payload)), 5); self._last_replay_key = None
-                if int(payload) == self._projection_attempt_id:
+                if int(payload) == self._projection_target_attempt_id():
                     self._refresh_projection_preview(retry=True)
             elif event == "projection_progress":
                 key, value = payload
@@ -2511,13 +2520,13 @@ class MainWindow:
                 if attempt_id == self._manual_takeoff_scan_id:
                     self._manual_takeoff_scan_id = None
                 self._handle_takeoff_candidate(int(attempt_id), int(index), float(confidence))
-                if int(attempt_id) == self._projection_attempt_id:
+                if int(attempt_id) == self._projection_target_attempt_id():
                     self._refresh_projection_preview()
             elif event == "takeoff_failed":
                 attempt_id, message = payload
                 if attempt_id == self._manual_takeoff_scan_id:
                     self._manual_takeoff_scan_id = None
-                if attempt_id == self._projection_attempt_id:
+                if attempt_id == self._projection_target_attempt_id():
                     self._refresh_projection_preview()
                 detail = str(message)
                 self._set_assist_warning(int(attempt_id))
@@ -2576,7 +2585,7 @@ class MainWindow:
             elif event == "message": self._show_message(str(payload), 6)
             elif event in {"attempt_deleted", "attempt_updated", "attempt_selected"}:
                 self._last_attempts_refresh = 0
-                if payload == self._projection_attempt_id:
+                if payload == self._projection_target_attempt_id():
                     self._refresh_projection_preview()
 
     # ------------------------------------------------ durable adjudication
@@ -3042,6 +3051,8 @@ class MainWindow:
             return False
         self._automatic_events_after_ns = time.monotonic_ns()
         self._automatic_analysis_ids.clear()
+        self._cancel_projection_motion()
+        self._projection_navigation_attempt_id = None
         self.playback.go_live(); self._last_replay_key = None
         if returning_from_replay:
             self.timeline.animate_return_to_live()
@@ -3076,12 +3087,15 @@ class MainWindow:
             return
         if self._system_paused:
             self._show_message(self._t("system.paused_message"), 5); return
-        self.playback.step(delta); self._last_replay_key = None
+        self._interrupt_projection_for_navigation()
+        self.playback.step(delta)
+        self._refresh_projection_preview()
 
     def select_relative_attempt(self, delta: int) -> None:
         if not self._trial_action_allowed("replay"):
             return
         if self.playback.select_relative_attempt(delta):
+            self._interrupt_projection_for_navigation()
             self._selected_action_attempt_id = self.playback.attempt_id
             self._last_replay_key = None; self.timeline.detail_center_ns = None; self._clear_assist_warning(); self._refresh_attempts()
             attempt = self.attempts.get_attempt(self.playback.attempt_id or -1)
@@ -3091,7 +3105,9 @@ class MainWindow:
     def seek_timeline(self, timestamp_ns: int) -> None:
         if not self._trial_action_allowed("replay"):
             return
-        self.playback.seek_timestamp(timestamp_ns); self._last_replay_key = None
+        self._interrupt_projection_for_navigation()
+        self.playback.seek_timestamp(timestamp_ns)
+        self._refresh_projection_preview()
 
     def _commit_timeline_zoom(self, seconds: float) -> None:
         value = max(60.0, min(3600.0, float(seconds)))
@@ -3223,6 +3239,16 @@ class MainWindow:
         )
         return max(0, min(attempt.frame_count - 1, next(index for index in indices if index is not None)))
 
+    def _projection_target_attempt_id(self) -> int | None:
+        if self.playback.mode is PlaybackMode.ATTEMPT:
+            return self.playback.attempt_id
+        return self._projection_attempt_id
+
+    def _interrupt_projection_for_navigation(self) -> None:
+        self._cancel_projection_motion()
+        if self.playback.mode is PlaybackMode.ATTEMPT:
+            self._projection_navigation_attempt_id = self.playback.attempt_id
+
     def _refresh_projection_preview(self, attempt_id: int | None = None, *, retry: bool = False) -> None:
         if self._closing or not hasattr(self, "projection_tab"):
             return
@@ -3230,11 +3256,11 @@ class MainWindow:
             self._projection_attempt_id = attempt_id
         if not (self._attempts_pane_added and self.side_notebook.select() == str(self.projection_tab)):
             self._cancel_projection_postroll_check()
-            self._cancel_projection_motion()
+            self._cancel_projection_motion(restore_anchor=True)
             self._projection_requested = None
             self.projection_progress.pack_forget()
             return
-        attempt = self.attempts.get_attempt(self._projection_attempt_id or -1)
+        attempt = self.attempts.get_attempt(self._projection_target_attempt_id() or -1)
         if attempt is None:
             attempt = next((item for item in reversed(self.attempts.attempts()) if item.frame_count), None)
             self._projection_attempt_id = attempt.attempt_id if attempt else None
@@ -3249,20 +3275,25 @@ class MainWindow:
             for button in self.projection_buttons.values():
                 button.state(["disabled"])
             return
-        index = self._projection_index(attempt)
+        anchor = self._projection_index(attempt)
+        index = anchor
+        if self.playback.mode is PlaybackMode.ATTEMPT and self.playback.attempt_id == attempt.attempt_id:
+            if self._projection_motion_offset is None:
+                index = max(0, min(attempt.frame_count - 1, self.playback.attempt_frame_index))
+        auto_motion = (index == anchor and attempt.attempt_id != self._projection_navigation_attempt_id)
         analysis_pending = (attempt.attempt_id == self._manual_takeoff_scan_id
                             or attempt.attempt_id in self._automatic_analysis_ids)
         has_motion_postroll = (attempt.state is not AttemptState.COLLECTING
                                or attempt.frame_count > index + round(MOTION_POST_SECONDS * attempt.fps))
-        motion_ready = has_motion_postroll and not analysis_pending
-        if not analysis_pending and not has_motion_postroll:
+        motion_ready = auto_motion and has_motion_postroll and not analysis_pending
+        if auto_motion and not analysis_pending and not has_motion_postroll:
             if self._projection_postroll_job is None:
                 self._projection_postroll_job = self.root.after(85, self._check_projection_postroll)
         else:
             self._cancel_projection_postroll_check()
         key = (attempt.attempt_id, index, self._projection_revision, motion_ready)
         if key != self._projection_requested:
-            self._cancel_projection_motion()
+            self._cancel_projection_motion(restore_anchor=True)
         if key != self._projection_requested or not self.projection_progress.winfo_manager():
             self.projection_progress.configure(value=0)
         self._projection_requested = key
@@ -3292,6 +3323,7 @@ class MainWindow:
                     index, attempt.fps, roi, stored, signature, area,
                     on_progress=lambda value: self.event_queue.put(("projection_progress", (key, value))),
                     include_motion=include_motion,
+                    reference_frame_index=anchor,
                 )
             except Exception:
                 self._logger.exception("Could not build attempt projection preview")
@@ -3302,20 +3334,11 @@ class MainWindow:
 
     def _show_projection_preview(self, attempt: AttemptSession, preview: ProjectionPreview) -> None:
         self.projection_progress.pack_forget()
-        label = self._t("projection.preview_attempt", attempt=attempt.attempt_id,
-                        athlete=self._attempt_roster_display(attempt), frame=preview.frame_index + 1)
-        details = self._decision_display(attempt.decision)
-        if attempt.automatic_advisory and attempt.automatic_advisory_frame_index == preview.frame_index:
-            details += " · " + self._t("judge.auto_advice", result=self._t("assist.automatic." + attempt.automatic_advisory))
         motion_key = (attempt.attempt_id, preview.frame_index)
         if len(preview.motion) > 1 and self._projection_played != motion_key:
             self._projection_played = motion_key
             self._play_projection_motion(preview, 0)
-        if self._projection_motion_offset is not None:
-            details += "\n" + self._t("projection.preview_slow_motion")
-        if preview.message_key:
-            details += "\n" + self._t(preview.message_key)
-        self.projection_status.configure(text=f"{label}\n{details}")
+        self._update_projection_status(attempt, preview)
         self._draw_projection_preview()
         editable = (
             preview.image is not None and not self._system_paused and self._projection_motion_offset is None
@@ -3326,6 +3349,23 @@ class MainWindow:
         )
         for button in self.projection_buttons.values():
             button.state(["!disabled"] if editable else ["disabled"])
+
+    def _update_projection_status(self, attempt: AttemptSession, preview: ProjectionPreview) -> None:
+        offset = self._projection_motion_offset
+        frame_index = preview.frame_index if offset is None else preview.motion[offset].frame_index
+        label = self._t("projection.preview_attempt", attempt=attempt.attempt_id,
+                        athlete=self._attempt_roster_display(attempt), frame=frame_index + 1)
+        details = self._decision_display(attempt.decision)
+        if attempt.automatic_advisory and attempt.automatic_advisory_frame_index == frame_index:
+            details += " · " + self._t("judge.auto_advice", result=self._t("assist.automatic." + attempt.automatic_advisory))
+        if offset is not None:
+            details += "\n" + self._t("projection.preview_slow_motion")
+        anchor = self._projection_index(attempt)
+        if frame_index != anchor:
+            details += "\n" + self._t("projection.preview_decisive_frame", frame=anchor + 1)
+        if preview.message_key:
+            details += "\n" + self._t(preview.message_key)
+        self.projection_status.configure(text=f"{label}\n{details}")
 
     def _check_projection_postroll(self) -> None:
         self._projection_postroll_job = None
@@ -3339,10 +3379,18 @@ class MainWindow:
     def _play_projection_motion(self, preview: ProjectionPreview, offset: int) -> None:
         self._projection_motion_job = None
         if offset == len(preview.motion):
+            self._restore_projection_anchor()
             self._projection_motion_offset = None
             self._refresh_projection_preview()
             return
         self._projection_motion_offset = offset
+        target_id = self._projection_requested[0]
+        if self.playback.mode is PlaybackMode.ATTEMPT and self.playback.attempt_id == target_id:
+            self.playback.attempt_frame_index = preview.motion[offset].frame_index
+            self._paint_frozen_replay()
+        attempt = self.attempts.get_attempt(target_id)
+        if attempt:
+            self._update_projection_status(attempt, preview)
         self._draw_projection_preview()
         # Play at quarter speed using the source timestamps, including skipped
         # input frames. Bound gaps in case the recording has damaged timing.
@@ -3352,7 +3400,15 @@ class MainWindow:
         delay_ms = max(20, min(320, round(gap_ns * 4 / 1e6)))
         self._projection_motion_job = self.root.after(delay_ms, self._play_projection_motion, preview, offset + 1)
 
-    def _cancel_projection_motion(self) -> None:
+    def _restore_projection_anchor(self) -> None:
+        target = self._projection_requested
+        if target and self.playback.mode is PlaybackMode.ATTEMPT and self.playback.attempt_id == target[0]:
+            self.playback.attempt_frame_index = target[1]
+            self._paint_frozen_replay()
+
+    def _cancel_projection_motion(self, *, restore_anchor: bool = False) -> None:
+        if restore_anchor and self._projection_motion_offset is not None:
+            self._restore_projection_anchor()
         if self._projection_motion_job is not None:
             self.root.after_cancel(self._projection_motion_job)
             self._projection_motion_job = None
@@ -4006,6 +4062,7 @@ class MainWindow:
             self._update_judging_controls()
             return
         if self.playback.select_attempt(attempt_id):
+            self._interrupt_projection_for_navigation()
             self._seek_deferred_frame(attempt_id)
             self._last_replay_key = None; self.timeline.detail_center_ns = None
         self._update_judging_controls()
@@ -4209,9 +4266,8 @@ class MainWindow:
             return
         if is_live:
             self._open_automatic_replay(attempt, advisory.frame_index)
-        elif self.playback.attempt_frame_index == attempt.freeze_frame_index:
-            self.playback.attempt_frame_index = advisory.frame_index
-            self._last_replay_key = None
+        else:
+            self._follow_takeoff_frame(attempt, advisory.frame_index)
         symbols = {AdvisoryStatus.VALID: "✓", AdvisoryStatus.FOUL: "✕", AdvisoryStatus.REVIEW: "⚠"}
         labels = {
             AdvisoryStatus.VALID: self._t("assist.automatic.valid"),
@@ -4359,7 +4415,17 @@ class MainWindow:
         self._clear_assist_warning()
         self._show_message(f"Take-off Assist found a motion peak near the board ({confidence:.0%}).", 5)
         attempt = self.attempts.get_attempt(attempt_id)
-        if attempt and self.playback.attempt_frame_index == attempt.freeze_frame_index:
+        if attempt:
+            self._follow_takeoff_frame(attempt, index)
+
+    def _follow_takeoff_frame(self, attempt: AttemptSession, index: int) -> None:
+        if attempt.attempt_id == self._projection_navigation_attempt_id:
+            return
+        target = self._projection_requested
+        playing_motion = (self._projection_motion_offset is not None
+                          and target is not None and target[0] == attempt.attempt_id)
+        if playing_motion or self.playback.attempt_frame_index == attempt.freeze_frame_index:
+            self._cancel_projection_motion()
             self.playback.attempt_frame_index = index
             self._last_replay_key = None
 

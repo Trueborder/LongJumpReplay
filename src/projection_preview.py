@@ -48,6 +48,7 @@ def build_projection_preview(
     *,
     on_progress: Callable[[int], None],
     include_motion: bool = False,
+    reference_frame_index: int | None = None,
 ) -> ProjectionPreview:
     media = read_frame(frame_index)
     frame, index, timestamp = media.frame_bgr, media.frame_index, media.timestamp_ns
@@ -56,16 +57,21 @@ def build_projection_preview(
     height, width = frame.shape[:2]
     on_progress(20)
     references = []
-    previous_indices = dict.fromkeys(max(0, index - max(1, round(fps * s))) for s in (.64, .48, .32))
-    previous_indices.pop(index, None)
+    reference = index if reference_frame_index is None else reference_frame_index
+    previous_indices = dict.fromkeys(max(0, reference - max(1, round(fps * s))) for s in (.64, .48, .32))
+    previous_indices.pop(reference, None)
     for loaded, previous in enumerate(previous_indices, 1):
-        image = read_frame(previous).frame_bgr
+        image = frame if previous == index else read_frame(previous).frame_bgr
         if image is not None and image.shape == frame.shape:
             references.append(image)
         on_progress(20 + 30 * loaded // len(previous_indices))
-    background = np.median(references, axis=0).astype(np.uint8) if len(references) > 1 else (
-        references[0] if references else frame
-    )
+    if len(references) > 1:
+        background = np.median(references, axis=0).astype(np.uint8)
+    elif references:
+        background = references[0]
+    else:
+        source = frame if reference == index else read_frame(reference).frame_bgr
+        background = source if source is not None and source.shape == frame.shape else frame
     on_progress(55)
     if calibration_matches(stored, camera_signature, (width, height)):
         assert stored is not None

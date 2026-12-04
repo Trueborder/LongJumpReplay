@@ -21,3 +21,13 @@ The open Projection tab plays a short quarter-speed sequence around the take-off
 The 25 FPS camera-file test played 13 projected frames around each of two visually checked attempts, one foul and one valid. Both sequences showed frames before and after the selected frame and stopped on it. The manually recorded valid verdict used the same frame and source timestamp. The camera-file test used a ten-second post-roll and confirmed that the preview was available during recording. Physical cameras and the installer remain outside this check.
 
 The final desktop suite passed 324 tests. The synthetic windowed launch verified cancellation on tab change and restoration of the decision frame. The capture, export and shutdown self-test passed.
+
+## Shared replay and Projection cursor
+
+Projection and the main replay canvas follow the same attempt and frame when a recorded attempt is open. The quarter-speed sequence advances both views and then holds both on the decision frame. Stepping or seeking interrupts the sequence and uses the selected recording frame in both views. The Projection label shows the decision frame number while another frame is selected. Switching to another recording changes the Projection target, and pending results cannot replace a newer frame selection. During Live, the main camera stays live and Projection follows the latest capture.
+
+Projection uses the decision frame's calibration references while navigating. When an exact displayed capture timestamp is still cached after encoding, the timeline reuses its frame index.
+
+The recorded 25 FPS foul played 13 matching frames in both views and stopped on the same frame. For the recorded valid attempt, stepping interrupted slow motion, the timeline selected the same frame in both views, and the saved verdict used that frame and timestamp. The windowed synthetic exercise verified returning to the shared decision frame after hiding Projection.
+
+The final desktop suite passed 325 tests and the capture/export self-test passed. This verification used existing camera footage and a synthetic source window. A packaged production release and physical-camera verification remain open.

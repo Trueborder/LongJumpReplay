@@ -553,6 +553,12 @@ class AttemptManager:
             if attempt.packets:
                 # Binary search is unnecessary at <= 5000 packets and avoids a dependency.
                 return min(range(len(attempt.packets)), key=lambda i: abs(attempt.packets[i].timestamp_ns - timestamp_ns))
+            # Frames already viewed can still have their original capture time
+            # after encoding, even when the average MP4 FPS maps it one frame off.
+            cached = self._frame_cache.get(attempt_id, {})
+            for index, (_, cached_timestamp) in cached.items():
+                if cached_timestamp == timestamp_ns and index < attempt.frame_count:
+                    return index
             index = round((timestamp_ns - attempt.start_timestamp_ns) / 1e9 * max(1.0, attempt.fps))
             return max(0, min(attempt.frame_count - 1, index))
 

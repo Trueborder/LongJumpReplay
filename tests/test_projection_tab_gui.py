@@ -68,14 +68,22 @@ def test_projection_tab_follows_two_attempts_and_defers_the_displayed_frame(tmp_
             preview = cached[1]
             offset = app._projection_motion_offset
             if offset is not None:
-                observed.setdefault("motion_frames", set()).add(preview.motion[offset].frame_index)
+                motion_frame = preview.motion[offset]
+                observed.setdefault("motion_frames", set()).add(motion_frame.frame_index)
+                assert app.playback.attempt_frame_index == motion_frame.frame_index
+                assert app._displayed_timestamp_ns == motion_frame.timestamp_ns
+                assert app._projection_painted[0] == id(motion_frame.image)
                 observed["judging_blocked_in_motion"] = app.projection_buttons[AttemptDecision.REVIEW].instate(["disabled"])
                 observed["recording_still_collecting"] = app.attempts.get_attempt(1).state is AttemptState.COLLECTING
                 app.projection_buttons[AttemptDecision.REVIEW].invoke()
             elif app.projection_buttons[AttemptDecision.REVIEW].instate(["!disabled"]):
                 observed["progress_hidden"] = not app.projection_progress.winfo_ismapped()
                 observed["frame"], observed["timestamp"] = preview.frame_index, preview.timestamp_ns
-                observed["restored_main"] = app._projection_painted[0] == id(preview.image)
+                observed["restored_main"] = (
+                    app._projection_painted[0] == id(preview.image)
+                    and app.playback.attempt_frame_index == preview.frame_index
+                    and app._displayed_timestamp_ns == preview.timestamp_ns
+                )
                 observed["visible"] = all(button.winfo_viewable() for button in (app.valid_button, app.foul_button, app.review_button))
                 app.projection_buttons[AttemptDecision.REVIEW].invoke()
                 state = "second_freeze"
@@ -180,3 +188,54 @@ def test_live_auto_valid_and_frozen_auto_switch_use_the_exact_attempt(tmp_path, 
     assert observed["frozen"] is AttemptDecision.NOT_DECIDED
     assert observed["assigned"] == 3
     assert observed["manual"] == (PlaybackMode.LIVE, AttemptDecision.FOUL)
+
+
+
+def test_projection_navigation_interrupts_slomo_and_judges_the_shared_cursor(tmp_path):
+    root, app = _window(tmp_path)
+    app.view_menu.invoke(app._t("judge.projection_tab"))
+    observed = {}
+    state = "start"
+
+    def drive():
+        nonlocal state
+        cached = app._projection_cached
+        if state == "start" and len(app.buffer) >= 12:
+            app.toggle_freeze()
+            state = "motion"
+        elif state == "motion" and app._projection_motion_offset is not None and app.playback.attempt_frame_index > 0:
+            previous = app.playback.attempt_frame_index
+            app.step_frame(-1)
+            observed["stepped_index"] = previous - 1
+            assert app._projection_motion_job is None
+            state = "step"
+        elif (state in {"step", "seek"} and cached and cached[0] == app._projection_requested
+              and cached[1].image is not None and app._displayed_timestamp_ns == cached[1].timestamp_ns
+              and app._projection_motion_offset is None):
+            preview = cached[1]
+            assert preview.frame_index == app.playback.attempt_frame_index
+            assert app._projection_painted[0] == id(preview.image)
+            if state == "step":
+                assert preview.frame_index == observed["stepped_index"]
+                attempt = app.attempts.get_attempt(app.playback.attempt_id)
+                target = app.attempts.get_frame(attempt.attempt_id, attempt.freeze_frame_index)
+                observed["seek_index"] = target.frame_index
+                app.seek_timeline(target.timestamp_ns)
+                state = "seek"
+            else:
+                assert preview.frame_index == observed["seek_index"]
+                attempt = app.attempts.get_attempt(app.playback.attempt_id)
+                app.projection_buttons[AttemptDecision.FOUL].invoke()
+                record = app.adjudication.get_for_attempt(attempt)
+                observed["saved"] = (record.selected_frame_index, record.selected_frame_timestamp_ns)
+                observed["expected"] = (preview.frame_index, preview.timestamp_ns)
+                observed["live"] = app.playback.mode is PlaybackMode.LIVE
+                app.close()
+                return
+        root.after(30, drive)
+
+    root.after(40, drive)
+    root.after(8000, app.close)
+    root.mainloop()
+    assert observed["saved"] == observed["expected"]
+    assert observed["live"]
