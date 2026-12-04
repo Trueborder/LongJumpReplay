@@ -13,3 +13,11 @@ The full desktop suite passed 324 tests. The targeted Tk workflow tests cover th
 The original 25 FPS camera recording supplied two annotated clips from one setup. The earlier frame-by-frame review identifies a foul at source frame 2561 (1:42.44) and a valid attempt at frame 3116 (2:04.64). The current Tk application replayed both clips twice. The first pair opened the foul for review, then switched to the valid attempt while frozen and waited for the manual verdict. The second foul again required manual review. The second valid attempt ran in Live and received the official automatic verdict. Projection showed progress and rendered the evidence. Both manual verdicts returned to Live immediately.
 
 The representative detection dataset required in validation/README.md still needs additional physical-camera angles, lighting, footwear and frame rates. This is a source change. No installer or signed production update was published.
+
+## Slow motion in Projection
+
+The open Projection tab plays a short quarter-speed sequence around the take-off frame once per new attempt. The decision frame comes from Auto Detect, Manual Freeze assist or the freeze frame. The tab waits for the brief post-roll needed for the preview while the rest of the recording continues. The same board geometry is used throughout playback. When playback ends, the tab holds the exact decision frame and enables its verdict buttons. Hiding the tab stops playback.
+
+The 25 FPS camera-file test played 13 projected frames around each of two visually checked attempts, one foul and one valid. Both sequences showed frames before and after the selected frame and stopped on it. The manually recorded valid verdict used the same frame and source timestamp. The camera-file test used a ten-second post-roll and confirmed that the preview was available during recording. Physical cameras and the installer remain outside this check.
+
+The final desktop suite passed 324 tests. The synthetic windowed launch verified cancellation on tab change and restoration of the decision frame. The capture, export and shutdown self-test passed.

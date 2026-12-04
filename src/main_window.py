@@ -60,7 +60,7 @@ from .exporter import save_bgr_png
 from .hotkeys import HotkeyRouter
 from .legacy_recording_migration import migrate_legacy_recordings
 from .models import AttemptDecision, AttemptSession, AttemptState, TimelineModel
-from .projection_preview import ProjectionPreview, build_projection_preview
+from .projection_preview import MOTION_POST_SECONDS, ProjectionPreview, build_projection_preview
 from .notifications import Notice, NoticeSeverity
 from .performance_monitor import PerformanceMonitor
 from .performance_view import PerformanceView
@@ -261,8 +261,13 @@ class MainWindow:
         self._top_view_loading_dialog: ProjectionProgressDialog | None = None
         self._top_view_loading_cancel: Event | None = None
         self._projection_attempt_id: int | None = None
-        self._projection_requested: tuple[int, int, int] | None = None
-        self._projection_cached: tuple[tuple[int, int, int], ProjectionPreview] | None = None
+        self._projection_requested: tuple[int, int, int, bool] | None = None
+        self._projection_cached: tuple[tuple[int, int, int, bool], ProjectionPreview] | None = None
+        self._projection_motion_job: str | None = None
+        self._projection_postroll_job: str | None = None
+        self._projection_motion_offset: int | None = None
+        self._projection_played: tuple[int, int] | None = None
+        self._manual_takeoff_scan_id: int | None = None
         self._projection_revision = 0
         self._projection_painted = None
         self._projection_busy = False
@@ -2502,11 +2507,18 @@ class MainWindow:
             elif event == "attempt_error":
                 attempt_id, error = payload; self._end_busy(); self._show_message(f"Attempt #{attempt_id:02d} error: {error}", 10)
             elif event == "takeoff_candidate":
-                attempt_id, index, confidence = payload; self._handle_takeoff_candidate(int(attempt_id), int(index), float(confidence))
+                attempt_id, index, confidence = payload
+                if attempt_id == self._manual_takeoff_scan_id:
+                    self._manual_takeoff_scan_id = None
+                self._handle_takeoff_candidate(int(attempt_id), int(index), float(confidence))
                 if int(attempt_id) == self._projection_attempt_id:
                     self._refresh_projection_preview()
             elif event == "takeoff_failed":
                 attempt_id, message = payload
+                if attempt_id == self._manual_takeoff_scan_id:
+                    self._manual_takeoff_scan_id = None
+                if attempt_id == self._projection_attempt_id:
+                    self._refresh_projection_preview()
                 detail = str(message)
                 self._set_assist_warning(int(attempt_id))
                 self._show_message(detail, 8)
@@ -3217,6 +3229,8 @@ class MainWindow:
         if attempt_id is not None:
             self._projection_attempt_id = attempt_id
         if not (self._attempts_pane_added and self.side_notebook.select() == str(self.projection_tab)):
+            self._cancel_projection_postroll_check()
+            self._cancel_projection_motion()
             self._projection_requested = None
             self.projection_progress.pack_forget()
             return
@@ -3225,6 +3239,8 @@ class MainWindow:
             attempt = next((item for item in reversed(self.attempts.attempts()) if item.frame_count), None)
             self._projection_attempt_id = attempt.attempt_id if attempt else None
         if attempt is None or attempt.frame_count <= 0:
+            self._cancel_projection_postroll_check()
+            self._cancel_projection_motion()
             self._projection_requested = None
             self._projection_cached = None
             self.projection_status.configure(text=self._t("projection.preview_waiting"))
@@ -3234,7 +3250,19 @@ class MainWindow:
                 button.state(["disabled"])
             return
         index = self._projection_index(attempt)
-        key = (attempt.attempt_id, index, self._projection_revision)
+        analysis_pending = (attempt.attempt_id == self._manual_takeoff_scan_id
+                            or attempt.attempt_id in self._automatic_analysis_ids)
+        has_motion_postroll = (attempt.state is not AttemptState.COLLECTING
+                               or attempt.frame_count > index + round(MOTION_POST_SECONDS * attempt.fps))
+        motion_ready = has_motion_postroll and not analysis_pending
+        if not analysis_pending and not has_motion_postroll:
+            if self._projection_postroll_job is None:
+                self._projection_postroll_job = self.root.after(85, self._check_projection_postroll)
+        else:
+            self._cancel_projection_postroll_check()
+        key = (attempt.attempt_id, index, self._projection_revision, motion_ready)
+        if key != self._projection_requested:
+            self._cancel_projection_motion()
         if key != self._projection_requested or not self.projection_progress.winfo_manager():
             self.projection_progress.configure(value=0)
         self._projection_requested = key
@@ -3255,6 +3283,7 @@ class MainWindow:
         display = self.config.display
         roi = (display.board_roi_x, display.board_roi_y, display.board_roi_width, display.board_roi_height)
         area = tuple(map(tuple, self.config.top_view_projection.foul_area))
+        include_motion = motion_ready and self._projection_played != key[:2]
 
         def worker() -> None:
             try:
@@ -3262,6 +3291,7 @@ class MainWindow:
                     lambda frame: self.attempts.get_frame(key[0], frame),
                     index, attempt.fps, roi, stored, signature, area,
                     on_progress=lambda value: self.event_queue.put(("projection_progress", (key, value))),
+                    include_motion=include_motion,
                 )
             except Exception:
                 self._logger.exception("Could not build attempt projection preview")
@@ -3277,12 +3307,18 @@ class MainWindow:
         details = self._decision_display(attempt.decision)
         if attempt.automatic_advisory and attempt.automatic_advisory_frame_index == preview.frame_index:
             details += " · " + self._t("judge.auto_advice", result=self._t("assist.automatic." + attempt.automatic_advisory))
+        motion_key = (attempt.attempt_id, preview.frame_index)
+        if len(preview.motion) > 1 and self._projection_played != motion_key:
+            self._projection_played = motion_key
+            self._play_projection_motion(preview, 0)
+        if self._projection_motion_offset is not None:
+            details += "\n" + self._t("projection.preview_slow_motion")
         if preview.message_key:
             details += "\n" + self._t(preview.message_key)
         self.projection_status.configure(text=f"{label}\n{details}")
         self._draw_projection_preview()
         editable = (
-            preview.image is not None and not self._system_paused
+            preview.image is not None and not self._system_paused and self._projection_motion_offset is None
             and self.config.competition.enabled and self.config.competition.decision_controls_enabled
             and self.config.display.show_decision_controls
             and self._trial_action_allowed("judging", announce=False)
@@ -3291,10 +3327,45 @@ class MainWindow:
         for button in self.projection_buttons.values():
             button.state(["!disabled"] if editable else ["disabled"])
 
+    def _check_projection_postroll(self) -> None:
+        self._projection_postroll_job = None
+        self._refresh_projection_preview()
+
+    def _cancel_projection_postroll_check(self) -> None:
+        if self._projection_postroll_job is not None:
+            self.root.after_cancel(self._projection_postroll_job)
+            self._projection_postroll_job = None
+
+    def _play_projection_motion(self, preview: ProjectionPreview, offset: int) -> None:
+        self._projection_motion_job = None
+        if offset == len(preview.motion):
+            self._projection_motion_offset = None
+            self._refresh_projection_preview()
+            return
+        self._projection_motion_offset = offset
+        self._draw_projection_preview()
+        # Play at quarter speed using the source timestamps, including skipped
+        # input frames. Bound gaps in case the recording has damaged timing.
+        next_offset = min(offset + 1, len(preview.motion) - 1)
+        previous_offset = next_offset - 1
+        gap_ns = preview.motion[next_offset].timestamp_ns - preview.motion[previous_offset].timestamp_ns
+        delay_ms = max(20, min(320, round(gap_ns * 4 / 1e6)))
+        self._projection_motion_job = self.root.after(delay_ms, self._play_projection_motion, preview, offset + 1)
+
+    def _cancel_projection_motion(self) -> None:
+        if self._projection_motion_job is not None:
+            self.root.after_cancel(self._projection_motion_job)
+            self._projection_motion_job = None
+        self._projection_motion_offset = None
+
     def _draw_projection_preview(self) -> None:
         canvas = self.projection_canvas
         cached = self._projection_cached
-        image = cached[1].image if cached and cached[0] == self._projection_requested else None
+        image = None
+        if cached and cached[0] == self._projection_requested:
+            preview = cached[1]
+            offset = self._projection_motion_offset
+            image = preview.image if offset is None else preview.motion[offset].image
         if image is None:
             canvas.itemconfigure(self._projection_canvas_image, image="")
             self._projection_photo = None
@@ -3314,7 +3385,7 @@ class MainWindow:
 
     def _judge_projection_preview(self, decision: AttemptDecision) -> None:
         cached, target = self._projection_cached, self._projection_requested
-        if cached and cached[0] == target and cached[1].image is not None:
+        if cached and cached[0] == target and cached[1].image is not None and self._projection_motion_offset is None:
             preview = cached[1]
             self._judge_projection_frame(cached[0][0], preview.frame_index, preview.timestamp_ns, decision)
 
@@ -4237,6 +4308,7 @@ class MainWindow:
     def _start_takeoff_analysis(self, attempt_id: int) -> None:
         attempt = self.attempts.get_attempt(attempt_id)
         if not attempt: return
+        self._manual_takeoff_scan_id = attempt_id
         d, a = self.config.display, self.config.takeoff_assist
         roi = (d.board_roi_x, d.board_roi_y, d.board_roi_width, d.board_roi_height)
         def worker() -> None:
@@ -5316,6 +5388,8 @@ class MainWindow:
             return
         self._shutdown_retention_plan = retention
         self._closing = True
+        self._cancel_projection_postroll_check()
+        self._cancel_projection_motion()
         self._automatic_capture_settings = None
         if self._top_view_loading_cancel is not None:
             self._top_view_loading_cancel.set()

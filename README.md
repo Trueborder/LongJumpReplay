@@ -201,7 +201,7 @@ The digital take-off line can be moved and rotated. A separate board ROI can be 
 
 Under **Settings → Take-off**, choose **Off**, **Manual Freeze**, or **Auto Detect**. Manual Freeze seeks to the likely take-off frame after the operator freezes the replay. Auto Detect uses the confirmed board calibration. It records clear Valid attempts from Live and opens possible fouls and uncertain events for review. While reviewing, a new take-off opens its own replay and awaits a manual verdict.
 
-A saved manual verdict returns to Live. Optional distance and wind can be entered there. **View → Projection** opens the latest attempt's top-down preview and shows progress while it loads.
+A saved manual verdict returns to Live. Optional distance and wind can be entered there. **View → Projection** opens the latest attempt's top-down preview and shows progress while it loads. The tab plays a short quarter-speed sequence around the take-off and then holds the verdict frame.
 
 ## ShuttleXpress defaults
 

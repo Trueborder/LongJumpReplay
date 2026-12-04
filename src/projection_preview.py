@@ -14,8 +14,18 @@ from .top_view_projection import (
     detect_board_corners,
     detect_foul_line,
     foul_line_from_area_px,
-    render_board_evidence,
+    prepare_board_evidence_renderer,
 )
+
+
+MOTION_POST_SECONDS = .16
+
+
+@dataclass(frozen=True, slots=True)
+class ProjectionMotionFrame:
+    image: np.ndarray
+    frame_index: int
+    timestamp_ns: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,6 +34,7 @@ class ProjectionPreview:
     timestamp_ns: int
     image: np.ndarray | None = None
     message_key: str = ""
+    motion: tuple[ProjectionMotionFrame, ...] = ()
 
 
 def build_projection_preview(
@@ -36,6 +47,7 @@ def build_projection_preview(
     foul_area: Sequence[Sequence[float]],
     *,
     on_progress: Callable[[int], None],
+    include_motion: bool = False,
 ) -> ProjectionPreview:
     media = read_frame(frame_index)
     frame, index, timestamp = media.frame_bgr, media.frame_index, media.timestamp_ns
@@ -71,7 +83,25 @@ def build_projection_preview(
         if board is None or line is None:
             return ProjectionPreview(index, timestamp, message_key="projection.preview_needs_calibration")
         calibration = create_projection_calibration(board, line, (width, height), camera_signature)
+    render = prepare_board_evidence_renderer((width, height), calibration, band, (), background=background)
+    image = render(frame)
     on_progress(80)
-    image = render_board_evidence(frame, calibration, band, (), background=background)
-    on_progress(100)
-    return ProjectionPreview(index, timestamp, image)
+    motion = []
+    if include_motion:
+        # Keep the decisive frame in the sequence even when sampling fast inputs.
+        fps = max(1.0, fps)
+        step = max(1, round(fps / 25))
+        before = min(index, round(.32 * fps))
+        after = min(media.frame_count - index - 1, round(MOTION_POST_SECONDS * fps))
+        indices = [*range(index - (before // step) * step, index, step),
+                   index, *range(index + step, index + after + 1, step)]
+        for done, position in enumerate(indices, 1):
+            item = media if position == index else read_frame(position)
+            source = item.frame_bgr
+            if source is not None and item.frame_index == position and source.shape == frame.shape:
+                projected = image if position == index else render(source)
+                motion.append(ProjectionMotionFrame(projected, item.frame_index, item.timestamp_ns))
+            on_progress(80 + 20 * done // len(indices))
+    else:
+        on_progress(100)
+    return ProjectionPreview(index, timestamp, image, motion=tuple(motion))

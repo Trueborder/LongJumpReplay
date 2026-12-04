@@ -3,7 +3,7 @@ import tkinter as tk
 from src.automatic_takeoff import AdvisoryStatus, AutomaticAdvisory, TakeoffEvent
 from src.config import AppConfig
 from src.main_window import MainWindow
-from src.models import AttemptDecision
+from src.models import AttemptDecision, AttemptState
 from src.playback import PlaybackMode
 from src.top_view_projection import ProjectionCalibration
 
@@ -46,6 +46,7 @@ def test_projection_tab_follows_two_attempts_and_defers_the_displayed_frame(tmp_
 
     monkeypatch.setattr(main_window, "build_projection_preview", preview)
     root, app = _window(tmp_path)
+    app.config.attempts.post_seconds = 10
     app.var_show_attempts.set(False)
     app.toggle_attempts_panel()
     app.view_menu.invoke(app._t("judge.projection_tab"))
@@ -56,23 +57,33 @@ def test_projection_tab_follows_two_attempts_and_defers_the_displayed_frame(tmp_
     def drive():
         nonlocal state
         cached = app._projection_cached
-        if state == "start" and app.buffer.newest() is not None:
+        if state == "start" and len(app.buffer) >= 8:
             app.freeze_button.invoke()
             state = "first"
         elif state == "first" and not allow_projection.is_set():
             if app.projection_progress.winfo_viewable() and int(app.projection_progress.cget("value")) == 20:
                 observed["progress"] = True
                 allow_projection.set()
-        elif state == "first" and cached and cached[0][0] == 1 and cached[1].image is not None:
-            observed["progress_hidden"] = not app.projection_progress.winfo_ismapped()
-            observed["frame"], observed["timestamp"] = cached[1].frame_index, cached[1].timestamp_ns
-            observed["visible"] = all(button.winfo_viewable() for button in (app.valid_button, app.foul_button, app.review_button))
-            app.projection_buttons[AttemptDecision.REVIEW].invoke()
-            state = "second_freeze"
+        elif state == "first" and cached and cached[0][0] == 1 and len(cached[1].motion) > 1:
+            preview = cached[1]
+            offset = app._projection_motion_offset
+            if offset is not None:
+                observed.setdefault("motion_frames", set()).add(preview.motion[offset].frame_index)
+                observed["judging_blocked_in_motion"] = app.projection_buttons[AttemptDecision.REVIEW].instate(["disabled"])
+                observed["recording_still_collecting"] = app.attempts.get_attempt(1).state is AttemptState.COLLECTING
+                app.projection_buttons[AttemptDecision.REVIEW].invoke()
+            elif app.projection_buttons[AttemptDecision.REVIEW].instate(["!disabled"]):
+                observed["progress_hidden"] = not app.projection_progress.winfo_ismapped()
+                observed["frame"], observed["timestamp"] = preview.frame_index, preview.timestamp_ns
+                observed["restored_main"] = app._projection_painted[0] == id(preview.image)
+                observed["visible"] = all(button.winfo_viewable() for button in (app.valid_button, app.foul_button, app.review_button))
+                app.projection_buttons[AttemptDecision.REVIEW].invoke()
+                state = "second_freeze"
         elif state == "second_freeze" and app.playback.mode is PlaybackMode.LIVE:
             app.freeze_button.invoke()
             state = "second"
-        elif state == "second" and cached and cached[0][0] == 2 and cached[1].image is not None:
+        elif (state == "second" and cached and cached[0][0] == 2
+              and app.projection_buttons[AttemptDecision.VALID].instate(["!disabled"])):
             app.projection_buttons[AttemptDecision.VALID].invoke()
             state = "inspect"
         elif state == "inspect" and app.playback.mode is PlaybackMode.LIVE:
@@ -100,6 +111,9 @@ def test_projection_tab_follows_two_attempts_and_defers_the_displayed_frame(tmp_
     assert observed["reopened"] == observed["frame"]
     assert observed["visible"]
     assert observed["progress"] and observed["progress_hidden"]
+    assert observed["judging_blocked_in_motion"] and observed["restored_main"]
+    assert observed["recording_still_collecting"]
+    assert min(observed["motion_frames"]) < observed["frame"] < max(observed["motion_frames"])
 
 
 def test_live_auto_valid_and_frozen_auto_switch_use_the_exact_attempt(tmp_path, monkeypatch):

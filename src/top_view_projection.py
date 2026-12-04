@@ -1343,13 +1343,29 @@ def render_board_evidence(
     background: np.ndarray | None = None,
     show_overlays: bool = True,
 ) -> np.ndarray:
-    """Rectify the evidence around the line, including both sides of the board."""
     frame_size = (frame.shape[1], frame.shape[0])
+    render = prepare_board_evidence_renderer(
+        frame_size, calibration, foul_area_px, shoe_points_px,
+        background=background, show_overlays=show_overlays,
+    )
+    return render(frame)
+
+
+def prepare_board_evidence_renderer(
+    frame_size: tuple[int, int],
+    calibration: ProjectionCalibration,
+    foul_area_px: Sequence[Sequence[float]],
+    shoe_points_px: Sequence[Sequence[float]],
+    *,
+    background: np.ndarray | None = None,
+    show_overlays: bool = True,
+) -> Callable[[np.ndarray], np.ndarray]:
+    """Reuse the same rectification and overlays throughout a replay."""
     scale = np.asarray(frame_size, np.float32)
     corrected = corrected_projection_calibration(calibration, frame_size)
     normalized_line_px = np.asarray(calibration.foul_line, np.float32) * scale
     foul_area = np.asarray(foul_area_px, np.float32)
-    if len(foul_area) == 4 and background is not None and background.shape == frame.shape:
+    if len(foul_area) == 4 and background is not None and background.shape[1::-1] == frame_size:
         lens_scale = min(1.0, 720 / max(frame_size))
         guide = cv2.resize(background, None, fx=lens_scale, fy=lens_scale, interpolation=cv2.INTER_AREA)
         strip_outline = curved_foul_outline(
@@ -1398,10 +1414,8 @@ def render_board_evidence(
         (0, extent[1] / 1000, -low[1] * extent[1]),
         (0, 0, 1),
     ))
-    result = cv2.warpPerspective(
-        undistort_frame_for_projection(frame, calibration), transform @ homography, (width, height),
-        borderValue=(18, 21, 26),
-    )
+    warp = transform @ homography
+    overlays = []
     if show_overlays:
         for points, closed, colour, thickness in (
             (strip, True, (135, 125, 245), 1),
@@ -1412,8 +1426,18 @@ def render_board_evidence(
                 # The renderer clips ordinary off-canvas points; the numeric
                 # clamp only protects the integer conversion of extreme ones.
                 pixels = np.rint(np.clip((points - low) * extent, -1e6, 1e6)).astype(np.int32)
-                cv2.polylines(result, [pixels], closed, colour, thickness, cv2.LINE_AA)
-    return result
+                overlays.append((pixels, closed, colour, thickness))
+
+    def render(frame: np.ndarray) -> np.ndarray:
+        result = cv2.warpPerspective(
+            undistort_frame_for_projection(frame, calibration), warp, (width, height),
+            borderValue=(18, 21, 26),
+        )
+        for pixels, closed, colour, thickness in overlays:
+            cv2.polylines(result, [pixels], closed, colour, thickness, cv2.LINE_AA)
+        return result
+
+    return render
 
 
 def render_board_projection_image(
