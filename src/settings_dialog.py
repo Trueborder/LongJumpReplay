@@ -222,7 +222,7 @@ class SettingsDialog(tk.Toplevel):
             "camera_recording": (self._build_camera, self._build_replay),
             "competition": (self._build_competition, self._build_rounds, self._build_timer, self._build_final),
             "judging": (self._build_decisions, self._build_evidence),
-            "board_assist": (self._build_board, self._build_assist),
+            "board_assist": (self._build_assist, self._build_board),
             "workspace_controls": (self._build_views, self._build_hotkeys, self._build_shuttle),
             "licence": (self._build_licence,),
             "advanced": (self._build_performance, self._build_camera_advanced, self._build_advanced),
@@ -1091,30 +1091,24 @@ class SettingsDialog(tk.Toplevel):
             self._mark_dirty()
 
     def _build_decisions(self, f: ttk.Frame) -> None:
-        r = self._title(f, "Attempts & decisions", "Pokusy a rozhodnutí", "Recording completion and judging are independent. By default, returning to Live stores the result as Not decided and advances the roster.", "Dokončení záznamu a rozhodnutí jsou oddělené. Ve výchozím nastavení návrat na Živě uloží stav Nerozhodnuto a posune pořadník.")
+        r = self._title(f, "Attempts & decisions", "Pokusy a rozhodnutí", "A saved verdict returns the camera to Live. Unjudged attempts can stay open for later review.", "Po uložení verdiktu se kamera vrátí na Živě. Nerozhodnuté pokusy lze zkontrolovat později.")
         c = self.working.competition
         vals = {
             "decision_controls": tk.BooleanVar(value=c.decision_controls_enabled),
             "require_decision": tk.BooleanVar(value=c.require_decision_before_continue),
-            "advance_complete": tk.BooleanVar(value=c.auto_advance_on_attempt_complete),
-            "advance_decision": tk.BooleanVar(value=c.auto_advance_after_decision),
+            "advance_complete": tk.BooleanVar(value=c.auto_advance_on_attempt_complete or c.auto_advance_after_decision),
             "auto_evidence": tk.BooleanVar(value=c.auto_save_evidence),
             "prompt_distance": tk.BooleanVar(value=c.prompt_distance_after_valid),
             "prompt_wind": tk.BooleanVar(value=c.prompt_wind_after_valid),
-            "auto_live": tk.BooleanVar(value=c.auto_return_live),
-            "auto_live_delay": tk.DoubleVar(value=c.auto_return_delay_seconds),
             "special_results": tk.BooleanVar(value=c.enable_special_results),
         }
         self._vars.update(vals)
         self._row(f, r, "Show decision buttons", "Zobrazit rozhodovací tlačítka", vals["decision_controls"], "check", impact="low"); r += 1
         self._row(f, r, "Require a decision before continuing", "Vyžadovat rozhodnutí před pokračováním", vals["require_decision"], "check", desc_en="Off by default. When off, Not decided attempts do not block the next athlete.", desc_cs="Ve výchozím stavu vypnuto. Nerozhodnutý pokus neblokuje dalšího závodníka."); r += 1
         self._row(f, r, "Advance athlete when attempt is completed", "Posunout závodníka po dokončení pokusu", vals["advance_complete"], "check"); r += 1
-        self._row(f, r, "Advance immediately after a decision", "Posunout ihned po rozhodnutí", vals["advance_decision"], "check"); r += 1
         self._row(f, r, "Save evidence automatically after a decision", "Automaticky uložit důkaz po rozhodnutí", vals["auto_evidence"], "check", impact="medium"); r += 1
         self._row(f, r, "Offer distance after a Valid verdict", "Po platném pokusu nabídnout zadání délky", vals["prompt_distance"], "check", desc_en="Enter whole centimetres; optional and always skippable. The camera never estimates distance.", desc_cs="Zadává se v celých centimetrech; volitelné a vždy přeskočitelné. Kamera délku neodhaduje.", impact="low"); r += 1
         self._row(f, r, "Offer optional wind with distance", "S délkou nabídnout volitelný vítr", vals["prompt_wind"], "check", desc_en="A missing wind reading never blocks judging.", desc_cs="Chybějící údaj o větru nikdy neblokuje rozhodování.", impact="low"); r += 1
-        self._row(f, r, "Return to Live automatically after a decision", "Automaticky se vrátit na Živě po rozhodnutí", vals["auto_live"], "check", impact="low"); r += 1
-        self._row(f, r, "Automatic Live delay (seconds)", "Prodleva automatického návratu (s)", vals["auto_live_delay"]); r += 1
         self._row(f, r, "Enable Passed / DNS / Withdrawn / Reattempt", "Zapnout Vynecháno / DNS / Odstoupení / Opakování", vals["special_results"], "check")
 
 
@@ -1211,36 +1205,24 @@ class SettingsDialog(tk.Toplevel):
         resize_help.grid(row=r, column=0, columnspan=4, sticky="ew", pady=(10, 4))
 
     def _build_assist(self, f: ttk.Frame) -> None:
-        r = self._title(f, "Take-off Assist", "Asistent odrazu", "Finds a local motion peak inside the board ROI. It never decides Valid or Foul.", "Vyhledá lokální vrchol pohybu uvnitř oblasti prkna. Nikdy sám nerozhodne platný pokus nebo přešlap.")
+        r = self._title(f, "Take-off detection", "Detekce odrazu",
+                        "Choose how Long Jump Replay finds the take-off frame.",
+                        "Vyberte, jak má Long Jump Replay najít snímek odrazu.")
         a = self.working.takeoff_assist
-        vals = {
-            "assist_enabled": tk.BooleanVar(value=a.enabled), "assist_auto_seek": tk.BooleanVar(value=a.auto_seek_after_freeze),
-            "quick_review": tk.BooleanVar(value=a.quick_review_enabled), "quick_speed": tk.DoubleVar(value=a.quick_review_speed),
-            "assist_before": tk.DoubleVar(value=a.analysis_seconds_before_freeze), "assist_after": tk.DoubleVar(value=a.analysis_seconds_after_freeze),
-            "assist_confidence": tk.DoubleVar(value=a.minimum_confidence), "assist_width": tk.IntVar(value=a.downscale_width),
-            "automatic_monitor": tk.BooleanVar(value=a.automatic_monitor_enabled),
-            "automatic_post_action": tk.StringVar(value=a.automatic_post_action),
-            "automatic_sound": tk.BooleanVar(value=a.automatic_foul_sound),
-            "automatic_timeout": tk.DoubleVar(value=a.automatic_analysis_timeout_seconds),
-            "automatic_cooldown": tk.DoubleVar(value=a.automatic_cooldown_seconds),
-            "automatic_collect": tk.BooleanVar(value=a.automatic_collect_samples),
-        }
-        self._vars.update(vals)
-        self._row(f, r, "Enable Take-off Assist", "Zapnout asistenta odrazu", vals["assist_enabled"], "check", impact="high"); r += 1
-        self._row(f, r, "Automatic take-off advice", "Automatické doporučení odrazu", vals["automatic_monitor"], "check", desc_en="Pins a likely take-off from the live buffer and shows Valid, Foul or Review advice. The judge's official result is never changed automatically.", desc_cs="Připne pravděpodobný odraz ze živého bufferu a zobrazí doporučení Platný, Přešlap nebo Kontrola. Oficiální výsledek rozhodčího se nikdy nezmění automaticky.", impact="high"); r += 1
-        self._row(f, r, "After automatic advice", "Po automatickém doporučení", vals["automatic_post_action"], "combo", ("smart", "freeze", "live"), desc_en="Smart stays live after likely Valid and freezes on Foul or Review.", desc_cs="Chytrý režim zůstane živý po pravděpodobně platném pokusu a zmrazí obraz při přešlapu nebo nutné kontrole.", impact="high"); r += 1
-        self._row(f, r, "Sound on likely Foul", "Zvuk při pravděpodobném přešlapu", vals["automatic_sound"], "check", impact="medium"); r += 1
-        self._row(f, r, "Seek to candidate after Freeze", "Po zmrazení přesunout na kandidáta", vals["assist_auto_seek"], "check", desc_en="Moves the replay to the detected take-off frame when Quick Review is off.", desc_cs="Při vypnuté rychlé kontrole přesune replay na nalezený snímek odrazu.", impact="low"); r += 1
-        self._row(f, r, "Enable Quick Review", "Zapnout rychlou kontrolu", vals["quick_review"], "check", desc_en="Shows a short smooth replay around the detected take-off, then stops on the candidate.", desc_cs="Zobrazí krátký plynulý replay kolem nalezeného odrazu a zastaví na kandidátovi.", impact="high"); r += 1
-        self._row(f, r, "Quick Review speed", "Rychlost rychlé kontroly", vals["quick_speed"], desc_en="Controls how quickly the short review advances; it does not change camera capture.", desc_cs="Určuje rychlost krátké kontroly; nemění snímání kamery.", impact="medium"); r += 1
-        self._row(f, r, "Analyse seconds before Freeze", "Analyzovat sekundy před zmrazením", vals["assist_before"], desc_en="How far before Freeze the detector searches for the local motion peak.", desc_cs="Jak dlouho před zmrazením hledá detektor místní vrchol pohybu.", impact="high"); r += 1
-        self._row(f, r, "Analyse seconds after Freeze", "Analyzovat sekundy po zmrazení", vals["assist_after"], desc_en="Adds post-Freeze frames for delayed camera or operator timing.", desc_cs="Přidá snímky po zmrazení pro opožděnou kameru nebo reakci obsluhy.", impact="medium"); r += 1
-        self._row(f, r, "Minimum confidence (0–1)", "Minimální jistota (0–1)", vals["assist_confidence"], desc_en="Candidates below this confidence remain warnings and do not move the replay.", desc_cs="Kandidáti pod touto jistotou zůstanou varováním a replay se neposune.", impact="low"); r += 1
-        self._row(f, r, "Analysis width", "Šířka analýzy", vals["assist_width"], desc_en="Higher values cost more CPU. 160–240 is normally sufficient.", desc_cs="Vyšší hodnoty více zatěžují CPU. Obvykle stačí 160–240.", impact="very_high")
-        r += 1
-        self._row(f, r, "Automatic analysis timeout (s)", "Limit automatické analýzy (s)", vals["automatic_timeout"], desc_en="Falls back to Review instead of delaying the operator workflow.", desc_cs="Místo zdržení práce rozhodčího přejde na stav Kontrola.", impact="very_high"); r += 1
-        self._row(f, r, "Event cooldown (s)", "Prodleva mezi událostmi (s)", vals["automatic_cooldown"], desc_en="Prevents one jump from creating several recordings.", desc_cs="Zabrání vytvoření více záznamů z jednoho skoku.", impact="very_high"); r += 1
-        self._row(f, r, "Keep corrected validation samples locally", "Ukládat opravené validační vzorky místně", vals["automatic_collect"], "check", desc_en="Reserved for operator-approved local dataset samples. Nothing is uploaded.", desc_cs="Určeno pro místní vzorky schválené obsluhou. Nic se neodesílá.", impact="very_high")
+        modes = (self._txt("Off", "Vypnuto"), self._txt("Manual Freeze", "Ruční zmrazení"),
+                 self._txt("Auto Detect", "Auto Detect"))
+        selected = modes[0] if not a.enabled else modes[2] if a.automatic_monitor_enabled else modes[1]
+        mode = tk.StringVar(value=selected)
+        sound = tk.BooleanVar(value=a.automatic_foul_sound)
+        self._vars.update(detection_mode=mode, automatic_sound=sound, assist_width=tk.IntVar(value=a.downscale_width))
+        self._row(
+            f, r, "Detection mode", "Režim detekce", mode, "combo", modes, impact="high",
+            desc_en="Manual Freeze seeks to the take-off frame. Auto Detect needs board calibration, records Valid from Live, and opens other detections for review.",
+            desc_cs="Ruční zmrazení vyhledá snímek odrazu. Auto Detect vyžaduje kalibraci prkna, v živém režimu zapisuje platné pokusy a ostatní otevře ke kontrole.",
+        )
+        self._row(f, r + 1, "Sound on likely Foul", "Zvuk při pravděpodobném přešlapu",
+                  sound, "check", desc_en="Plays a sound when Auto Detect flags a foul.",
+                  desc_cs="Přehraje zvuk, když Auto Detect označí pravděpodobný přešlap.", impact="low")
 
     def _build_hotkeys(self, f: ttk.Frame) -> None:
         r = self._title(f, "Hotkeys", "Klávesové zkratky", "Shortcuts are captured before focused buttons, so Space always controls Freeze/Live.", "Zkratky se zachytávají před aktivními tlačítky, takže mezerník vždy ovládá Zmrazit/Živě.")
@@ -1311,7 +1293,7 @@ class SettingsDialog(tk.Toplevel):
         self._row(f, r, "Temporary video codec", "Kodek dočasného videa", self._vars["temp_codec"], impact="high"); r += 1
         self._row(f, r, "Export video codec", "Kodek exportovaného videa", self._vars["export_codec"], impact="high"); r += 1
         self._row(f, r, "JPEG encoder queue size", "Velikost fronty JPEG enkodéru", self._vars["queue_size"], impact="medium"); r += 1
-        self._row(f, r, "Store every Nth frame", "Ukládat každý N-tý snímek", self._vars["store_nth"], desc_en="Values above 1 reduce evidence temporal resolution. While automatic advice is active, it keeps at least 30 fps when the source allows it.", desc_cs="Hodnoty nad 1 snižují časové rozlišení důkazu. Zapnuté automatické doporučení ukládá nejméně 30 sn./s, pokud to zdroj umožňuje.", impact="very_high")
+        self._row(f, r, "Store every Nth frame", "Ukládat každý N-tý snímek", self._vars["store_nth"], desc_en="Values above 1 reduce evidence temporal resolution. While Auto Detect is active, it keeps at least 30 fps when the source allows it.", desc_cs="Hodnoty nad 1 snižují časové rozlišení důkazu. Zapnutá automatická detekce ukládá nejméně 30 sn./s, pokud to zdroj umožňuje.", impact="very_high")
 
     def _change_hotkey(self) -> None:
         if not self.hotkey_tree or not self.hotkey_tree.selection():
@@ -1387,8 +1369,9 @@ class SettingsDialog(tk.Toplevel):
         c.boys_enabled = bool(self._vars["boys_enabled"].get()); c.girls_enabled = bool(self._vars["girls_enabled"].get())
         c.boys_competitors = int(self._vars["boys_count"].get()); c.girls_competitors = int(self._vars["girls_count"].get()); c.default_attempts_per_competitor = int(self._vars["default_tries"].get())
         c.decision_controls_enabled = bool(self._vars["decision_controls"].get()); c.require_decision_before_continue = bool(self._vars["require_decision"].get())
-        c.auto_advance_on_attempt_complete = bool(self._vars["advance_complete"].get()); c.auto_advance_after_decision = bool(self._vars["advance_decision"].get())
-        c.auto_save_evidence = bool(self._vars["auto_evidence"].get()); c.auto_return_live = bool(self._vars["auto_live"].get()); c.auto_return_delay_seconds = float(self._vars["auto_live_delay"].get())
+        c.auto_advance_on_attempt_complete = bool(self._vars["advance_complete"].get())
+        c.auto_advance_after_decision = False
+        c.auto_save_evidence = bool(self._vars["auto_evidence"].get())
         c.prompt_distance_after_valid = bool(self._vars["prompt_distance"].get()); c.prompt_wind_after_valid = bool(self._vars["prompt_wind"].get())
         c.enable_special_results = bool(self._vars["special_results"].get())
         w.athlete_timer.duration_seconds = int(self._vars["athlete_timer_duration"].get())
@@ -1404,11 +1387,12 @@ class SettingsDialog(tk.Toplevel):
         d.show_live_preview = bool(self._vars["show_live"].get()); d.show_decision_controls = bool(self._vars["show_decisions"].get()); d.show_capture_warnings = bool(self._vars["show_warnings"].get()); d.show_takeoff_assist_badge = bool(self._vars["show_assist_badge"].get())
         d.comparison_enabled = bool(self._vars["comparison_enabled"].get()); d.comparison_offset_frames = int(self._vars["comparison_offset"].get())
         ta = w.takeoff_assist
-        ta.enabled = bool(self._vars["assist_enabled"].get()); ta.auto_seek_after_freeze = bool(self._vars["assist_auto_seek"].get()); ta.quick_review_enabled = bool(self._vars["quick_review"].get()); ta.quick_review_speed = float(self._vars["quick_speed"].get())
-        ta.analysis_seconds_before_freeze = float(self._vars["assist_before"].get()); ta.analysis_seconds_after_freeze = float(self._vars["assist_after"].get()); ta.minimum_confidence = float(self._vars["assist_confidence"].get()); ta.downscale_width = int(self._vars["assist_width"].get())
-        ta.automatic_monitor_enabled = bool(self._vars["automatic_monitor"].get()); ta.automatic_post_action = str(self._vars["automatic_post_action"].get())
-        ta.automatic_foul_sound = bool(self._vars["automatic_sound"].get()); ta.automatic_analysis_timeout_seconds = float(self._vars["automatic_timeout"].get())
-        ta.automatic_cooldown_seconds = float(self._vars["automatic_cooldown"].get()); ta.automatic_collect_samples = bool(self._vars["automatic_collect"].get())
+        mode = self._vars["detection_mode"].get()
+        ta.enabled = mode != self._txt("Off", "Vypnuto")
+        ta.automatic_monitor_enabled = mode == self._txt("Auto Detect", "Auto Detect")
+        ta.auto_seek_after_freeze = True
+        ta.downscale_width = int(self._vars["assist_width"].get())
+        ta.automatic_foul_sound = bool(self._vars["automatic_sound"].get())
         w.hotkeys.enabled = bool(self._vars["hotkeys_enabled"].get()); w.shuttle.enabled = bool(self._vars["shuttle_enabled"].get()); w.shuttle.direct_hid = bool(self._vars["direct_hid"].get())
         w.shuttle.button_map = {action: button for button, var in self.shuttle_vars.items() if (action := var.get()) != "none"}
         b.encoder_queue_size = int(self._vars["queue_size"].get()); b.store_every_nth_frame = int(self._vars["store_nth"].get())

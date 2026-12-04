@@ -1,6 +1,6 @@
 import tkinter as tk
 
-from src.automatic_takeoff import AdvisoryStatus, AutomaticAdvisory
+from src.automatic_takeoff import AdvisoryStatus, AutomaticAdvisory, TakeoffEvent
 from src.config import AppConfig
 from src.main_window import MainWindow
 from src.models import AttemptDecision
@@ -17,8 +17,6 @@ def _window(tmp_path):
     config.display.fullscreen = False
     config.competition.boys_competitors = 3
     config.competition.girls_enabled = False
-    config.competition.auto_return_live = True
-    config.competition.auto_return_delay_seconds = .05
     config.competition.auto_save_evidence = False
     config.takeoff_assist.enabled = False
     config.attempts.pre_seconds = .25
@@ -34,9 +32,24 @@ def _window(tmp_path):
     return root, app
 
 
-def test_projection_tab_follows_two_attempts_and_defers_the_displayed_frame(tmp_path):
+def test_projection_tab_follows_two_attempts_and_defers_the_displayed_frame(tmp_path, monkeypatch):
+    import src.main_window as main_window
+    from threading import Event
+
+    allow_projection = Event()
+    original_preview = main_window.build_projection_preview
+
+    def preview(*args, **kwargs):
+        kwargs["on_progress"](20)
+        allow_projection.wait(3)
+        return original_preview(*args, **kwargs)
+
+    monkeypatch.setattr(main_window, "build_projection_preview", preview)
     root, app = _window(tmp_path)
-    app.side_notebook.select(app.projection_tab)
+    app.var_show_attempts.set(False)
+    app.toggle_attempts_panel()
+    app.view_menu.invoke(app._t("judge.projection_tab"))
+    assert app.side_notebook.select() == str(app.projection_tab)
     observed = {}
     state = "start"
 
@@ -46,7 +59,12 @@ def test_projection_tab_follows_two_attempts_and_defers_the_displayed_frame(tmp_
         if state == "start" and app.buffer.newest() is not None:
             app.freeze_button.invoke()
             state = "first"
+        elif state == "first" and not allow_projection.is_set():
+            if app.projection_progress.winfo_viewable() and int(app.projection_progress.cget("value")) == 20:
+                observed["progress"] = True
+                allow_projection.set()
         elif state == "first" and cached and cached[0][0] == 1 and cached[1].image is not None:
+            observed["progress_hidden"] = not app.projection_progress.winfo_ismapped()
             observed["frame"], observed["timestamp"] = cached[1].frame_index, cached[1].timestamp_ns
             observed["visible"] = all(button.winfo_viewable() for button in (app.valid_button, app.foul_button, app.review_button))
             app.projection_buttons[AttemptDecision.REVIEW].invoke()
@@ -81,41 +99,70 @@ def test_projection_tab_follows_two_attempts_and_defers_the_displayed_frame(tmp_
     assert observed["queue"] == ("1",)
     assert observed["reopened"] == observed["frame"]
     assert observed["visible"]
+    assert observed["progress"] and observed["progress_hidden"]
 
 
-def test_automatic_valid_in_live_uses_thumbnail_and_waits_for_one_click(tmp_path):
+def test_live_auto_valid_and_frozen_auto_switch_use_the_exact_attempt(tmp_path, monkeypatch):
     root, app = _window(tmp_path)
+    app.config.takeoff_assist.enabled = True
+    app.config.takeoff_assist.automatic_monitor_enabled = True
+    app.config.takeoff_assist.automatic_foul_sound = False
+    app._takeoff_assist_entitled = True
+    # Deliver capture and analysis events explicitly against real buffered synthetic frames.
+    monkeypatch.setattr(app.automatic_takeoff, "offer", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(app, "_start_automatic_takeoff_analysis", lambda *_args: None)
     observed = {}
 
-    def create_pin():
-        attempt = app.attempts.create_attempt(competitor_group="Boys", competitor_number=1,
-                                              competitor_attempt_number=1, select=False)
-        if attempt is None:
-            root.after(60, create_pin)
-            return
-        app._latest_automatic_pin_id = attempt.attempt_id
-        app._automatic_analysis_ids.add(attempt.attempt_id)
-        app._handle_automatic_takeoff_result(attempt.attempt_id, AutomaticAdvisory(
-            AdvisoryStatus.VALID, .9, attempt.freeze_frame_index, None, None, "test advisory", 0.0,
-        ))
-        root.after(60, confirm)
+    def detect():
+        packet = app.buffer.newest()
+        app._handle_automatic_takeoff_event(TakeoffEvent(packet.timestamp_ns, .9))
+        return app.attempts.attempts()[-1]
 
-    def confirm():
-        if not app.quick_judge.winfo_viewable():
-            root.after(60, confirm)
+    def advise(attempt, status):
+        index = max(0, attempt.freeze_frame_index - 1)
+        app._handle_automatic_takeoff_result(attempt.attempt_id, AutomaticAdvisory(
+            status, .9, index, None, None, "test advisory", 0.0,
+        ))
+        return index
+
+    def run_live():
+        if app.buffer.newest() is None:
+            root.after(60, run_live)
             return
-        observed["only_thumbnail"] = app._projection_cached[1].image is None
-        observed["before"] = app.attempts.get_attempt(1).decision
-        app.quick_judge_button.invoke()
-        observed["after"] = app.attempts.get_attempt(1).decision
-        observed["mode"] = app.playback.mode
+        first = detect()
+        index = advise(first, AdvisoryStatus.VALID)
+        record = app.adjudication.get_for_attempt(first)
+        observed["auto"] = (record.verdict_source, record.verdict, record.selected_frame_index, record.selected_frame_timestamp_ns)
+        observed["exact"] = (index, app.attempts.get_frame(first.attempt_id, index).timestamp_ns)
+        observed["live"] = app.playback.mode is PlaybackMode.LIVE
         observed["next"] = app.competition.current_competitor()
+        app.toggle_freeze()
+        manual = app.attempts.get_attempt(app.playback.attempt_id)
+        timestamp = max(manual.freeze_timestamp_ns + 1, app._automatic_events_after_ns)
+        app._handle_automatic_takeoff_event(TakeoffEvent(timestamp, .9))
+        observed["same_jump"] = len(app.attempts.attempts()) == 2 and manual.attempt_id in app._automatic_analysis_ids
+        root.after(550, run_frozen)
+
+    def run_frozen():
+        previous_id = app.playback.attempt_id
+        detected = detect()
+        index = advise(detected, AdvisoryStatus.VALID)
+        observed["switched"] = previous_id != detected.attempt_id and app.playback.attempt_id == detected.attempt_id
+        observed["selected_frame"] = app.playback.attempt_frame_index == index
+        observed["older"] = app.attempts.get_attempt(previous_id).decision
+        observed["frozen"] = app.attempts.get_attempt(detected.attempt_id).decision
+        observed["assigned"] = detected.competitor_number
+        app.foul_button.invoke()
+        observed["manual"] = (app.playback.mode, app.attempts.get_attempt(detected.attempt_id).decision)
         app.close()
 
-    root.after(300, create_pin)
+    root.after(350, run_live)
     root.after(8000, app.close)
     root.mainloop()
-    assert observed == {
-        "only_thumbnail": True, "before": AttemptDecision.NOT_DECIDED, "after": AttemptDecision.VALID,
-        "mode": PlaybackMode.LIVE, "next": 2,
-    }
+    assert observed["auto"] == ("auto_detect", AttemptDecision.VALID.value, *observed["exact"])
+    assert observed["live"] and observed["next"] == 2
+    assert observed["same_jump"] and observed["switched"] and observed["selected_frame"]
+    assert observed["older"] is AttemptDecision.NOT_DECIDED
+    assert observed["frozen"] is AttemptDecision.NOT_DECIDED
+    assert observed["assigned"] == 3
+    assert observed["manual"] == (PlaybackMode.LIVE, AttemptDecision.FOUL)

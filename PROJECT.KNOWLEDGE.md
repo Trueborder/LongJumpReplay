@@ -260,9 +260,9 @@
 
 ## Judge controls and Projection tab (2026-12-04)
 
-- The Projection tab follows the latest capture and its decisive frame. Only the selected tab requests rectification. A single worker handles the latest requested preview; stale results are discarded on the Tk thread. The live confirmation card reads only a thumbnail and appears for an unambiguous valid advisory of the active athlete.
-- Projection verdicts use the attempt ID, frame index and source timestamp from their own preview. The official verdict remains an explicit judge action. Deferred Review recordings are retained past normal TTL and cache limits and reopen on their recorded review frame.
-- Narrow judging layouts reserve a dedicated verdict row. The competition wizard exposes the existing automatic Live setting. Camera-file and GUI checks are recorded in `docs/codex/JUDGE_PROJECTION_TAB_2026-12-04.md`.
+- The Projection tab follows the latest capture and its decisive frame. Only the selected tab requests rectification. A single worker handles the latest requested preview, reports frame, calibration and render progress, and discards stale results on the Tk thread.
+- Manual verdicts persist the attempt, frame index and source timestamp and return to Live immediately. Optional distance and wind stay available in Live. Deferred Review recordings are retained past normal TTL and cache limits and reopen on their recorded review frame.
+- Take-off settings choose Off, Manual Freeze frame seeking or Auto Detect. Auto Detect continues during replay, opens the newest replay and keeps older attempts in Recordings. Clear Valid while Live records an official result with the exact source frame and `auto_detect` verdict provenance. Possible fouls and uncertain attempts still require a judge. See `docs/codex/JUDGE_LIVE_2026-12-04.md` for current behavior and verification.
 
 ## EconomySuite player portal (2026-10-05)
 

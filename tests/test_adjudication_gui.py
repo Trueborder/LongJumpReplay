@@ -55,7 +55,7 @@ def test_valid_verdict_offers_skippable_measurement_and_persists_it(tmp_path):
     assert result["record"].wind_tenths == 17
 
 
-def test_skipping_post_verdict_measurement_returns_live_on_next_athlete(tmp_path):
+def test_manual_valid_returns_live_with_measurement_open_and_respects_manual_rotation(tmp_path):
     config = AppConfig()
     config.camera.source_type = "synthetic"
     config.camera.width, config.camera.height, config.camera.fps = 320, 180, 120
@@ -78,7 +78,12 @@ def test_skipping_post_verdict_measurement_returns_live_on_next_athlete(tmp_path
     result = {}
 
     root.after(650, app.toggle_freeze)
-    root.after(850, lambda: app.mark_decision(AttemptDecision.VALID))
+    def mark_valid():
+        app.mark_decision(AttemptDecision.VALID)
+        result["live_before_skip"] = app.playback.mode.value
+        result["strip_before_skip"] = bool(app._measurement_record_id)
+
+    root.after(850, mark_valid)
     root.after(950, app._skip_measurement)
 
     def inspect_and_close() -> None:
@@ -91,7 +96,10 @@ def test_skipping_post_verdict_measurement_returns_live_on_next_athlete(tmp_path
     root.after(6000, lambda: root.destroy() if root.winfo_exists() else None)
     root.mainloop()
 
-    assert result == {"athlete": 2, "mode": "LIVE", "strip_closed": True}
+    assert result == {
+        "live_before_skip": "LIVE", "strip_before_skip": True,
+        "athlete": 1, "mode": "LIVE", "strip_closed": True,
+    }
 
 
 def test_competition_board_measurement_popup_edits_centimetres_and_wind(tmp_path):

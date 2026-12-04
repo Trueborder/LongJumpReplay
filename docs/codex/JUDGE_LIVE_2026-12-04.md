@@ -1,0 +1,15 @@
+# Live, Auto Detect, and judge controls
+
+- Saving a manual verdict immediately returns the replay to Live. Optional distance and wind can be entered in Live. Roster rotation follows the configured advancement rule. An explicit Not decided verdict gives the operator a way to release the attempt for later review.
+- Auto Detect keeps monitoring the camera during replay. A new detection replaces the displayed replay and retains the previous recording in the library under the usual retention rules. If a manual Freeze just preceded detection and already covers the same take-off, Auto Detect reuses that recording. If strict judging blocks the previous roster slot, subsequent detected clips can open for review without being assigned to the wrong athlete.
+- A confident Valid detected in Live is stored against the exact attempt and advisory frame, with verdict source recorded as auto_detect. Foul and unclear evidence open for manual judging. A detection that arrives while frozen stays undecided even when the automatic advice is Valid. Returning to Live manually invalidates pending automatic UI actions, and a late advisory stays attached to its own attempt without reopening it.
+- View groups panels and board overlays, shows configured keyboard shortcuts, and opens Projection directly. Projection shows determinate progress during frame reads, calibration and rendering, and remains usable without blocking Live.
+- Settings offer three exclusive take-off modes, Off, Manual Freeze and Auto Detect. Manual Freeze seeks to a motion candidate. Auto Detect owns background monitoring and classification. Quick Review, the delayed Live timer, the confirmation card and the old automatic post-action selector were removed. Legacy config keys remain readable.
+
+## Verification
+
+The full desktop suite passed 324 tests. The targeted Tk workflow tests cover the same-jump Freeze handoff, a new take-off replacing old replay, the exact recorded frame and timestamp, returning Live before optional measurement, and visible projection progress. The command-line self-test and a windowed synthetic exercise covered the capture/export pipeline, Czech View and Settings, Projection, and Freeze/Live.
+
+The original 25 FPS camera recording supplied two annotated clips from one setup. The earlier frame-by-frame review identifies a foul at source frame 2561 (1:42.44) and a valid attempt at frame 3116 (2:04.64). The current Tk application replayed both clips twice. The first pair opened the foul for review, then switched to the valid attempt while frozen and waited for the manual verdict. The second foul again required manual review. The second valid attempt ran in Live and received the official automatic verdict. Projection showed progress and rendered the evidence. Both manual verdicts returned to Live immediately.
+
+The representative detection dataset required in validation/README.md still needs additional physical-camera angles, lighting, footwear and frame rates. This is a source change. No installer or signed production update was published.

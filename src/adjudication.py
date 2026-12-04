@@ -63,6 +63,7 @@ class AdjudicationRecord:
     competition_phase: str
     freeze_wall_time: float
     verdict: str = "Not decided"
+    verdict_source: str = ""
     verdict_wall_time: float = 0.0
     decision_latency_seconds: float | None = None
     correction_count: int = 0
@@ -262,6 +263,7 @@ class AdjudicationSessionStore:
         frame_index: int | None,
         frame_timestamp_ns: int,
         board_reference: BoardReferenceState | None = None,
+        source: str = "manual",
         now: float | None = None,
     ) -> AdjudicationRecord:
         with self._lock:
@@ -273,6 +275,7 @@ class AdjudicationSessionStore:
         if current.verdict != verdict and current.verdict_wall_time:
             updated.correction_count += 1
         updated.verdict = verdict
+        updated.verdict_source = source
         updated.verdict_wall_time = timestamp
         updated.decision_latency_seconds = max(0.0, timestamp - updated.freeze_wall_time)
         updated.selected_frame_index = frame_index

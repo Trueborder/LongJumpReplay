@@ -3,7 +3,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable, Sequence
 
-import cv2
 import numpy as np
 
 from .board_geometry import detect_partial_board
@@ -25,7 +24,6 @@ class ProjectionPreview:
     timestamp_ns: int
     image: np.ndarray | None = None
     message_key: str = ""
-    thumbnail: np.ndarray | None = None
 
 
 def build_projection_preview(
@@ -37,26 +35,26 @@ def build_projection_preview(
     camera_signature: str,
     foul_area: Sequence[Sequence[float]],
     *,
-    project: bool = True,
+    on_progress: Callable[[int], None],
 ) -> ProjectionPreview:
     media = read_frame(frame_index)
     frame, index, timestamp = media.frame_bgr, media.frame_index, media.timestamp_ns
     if frame is None:
         return ProjectionPreview(index, timestamp, message_key="projection.no_decodable")
     height, width = frame.shape[:2]
-    thumbnail = cv2.resize(frame, (120, max(1, round(120 * height / width))), interpolation=cv2.INTER_AREA)
-    if not project:
-        return ProjectionPreview(index, timestamp, thumbnail=thumbnail)
+    on_progress(20)
     references = []
-    for previous in dict.fromkeys(max(0, index - max(1, round(fps * s))) for s in (.64, .48, .32)):
-        if previous == index:
-            continue
+    previous_indices = dict.fromkeys(max(0, index - max(1, round(fps * s))) for s in (.64, .48, .32))
+    previous_indices.pop(index, None)
+    for loaded, previous in enumerate(previous_indices, 1):
         image = read_frame(previous).frame_bgr
         if image is not None and image.shape == frame.shape:
             references.append(image)
+        on_progress(20 + 30 * loaded // len(previous_indices))
     background = np.median(references, axis=0).astype(np.uint8) if len(references) > 1 else (
         references[0] if references else frame
     )
+    on_progress(55)
     if calibration_matches(stored, camera_signature, (width, height)):
         assert stored is not None
         calibration = stored
@@ -71,7 +69,9 @@ def build_projection_preview(
             line = detect_foul_line(background, board, allow_partial=False) if board is not None else None
             band = ()
         if board is None or line is None:
-            return ProjectionPreview(index, timestamp, message_key="projection.preview_needs_calibration", thumbnail=thumbnail)
+            return ProjectionPreview(index, timestamp, message_key="projection.preview_needs_calibration")
         calibration = create_projection_calibration(board, line, (width, height), camera_signature)
+    on_progress(80)
     image = render_board_evidence(frame, calibration, band, (), background=background)
-    return ProjectionPreview(index, timestamp, image, thumbnail=thumbnail)
+    on_progress(100)
+    return ProjectionPreview(index, timestamp, image)

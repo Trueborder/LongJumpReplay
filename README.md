@@ -181,22 +181,7 @@ The wizard configures:
 
 ## Settings categories
 
-1. General
-2. Language & appearance
-3. Performance
-4. Camera
-5. Board calibration
-6. Competition
-7. Athletes & rounds
-8. Attempts & decisions
-9. Final round
-10. Replay & storage
-11. Views
-12. Take-off Assist
-13. Hotkeys
-14. ShuttleXpress
-15. Recovery & export
-16. Advanced
+The default view shows General, Camera / recording, Competition, Judging, Take-off, and Licence. Enable **Show advanced tabs** to access Controls and Advanced.
 
 The footer remains fixed on every page:
 
@@ -214,7 +199,9 @@ The digital take-off line can be moved and rotated. A separate board ROI can be 
 - Shift-drag creates a board ROI;
 - drag the ROI or its corner to reposition/resize it.
 
-Take-off Assist only locates a likely local movement peak in the ROI. It never decides Valid or Foul.
+Under **Settings → Take-off**, choose **Off**, **Manual Freeze**, or **Auto Detect**. Manual Freeze seeks to the likely take-off frame after the operator freezes the replay. Auto Detect uses the confirmed board calibration. It records clear Valid attempts from Live and opens possible fouls and uncertain events for review. While reviewing, a new take-off opens its own replay and awaits a manual verdict.
+
+A saved manual verdict returns to Live. Optional distance and wind can be entered there. **View → Projection** opens the latest attempt's top-down preview and shows progress while it loads.
 
 ## ShuttleXpress defaults
 
