@@ -282,7 +282,10 @@ class AttemptManager:
             attempt = self._find_locked(attempt_id)
             if attempt is None:
                 return False
-            attempt.decision = AttemptDecision(decision)
+            decision = AttemptDecision(decision)
+            if attempt.decision is AttemptDecision.REVIEW and decision is not AttemptDecision.REVIEW:
+                attempt.expires_at_wall_time = time.time() + self.config.retention_minutes * 60
+            attempt.decision = decision
             attempt.decision_wall_time = time.time()
             self._write_metadata_locked(attempt)
         self.event_queue.put(("attempt_updated", attempt_id))
@@ -731,7 +734,7 @@ class AttemptManager:
     def _cleanup(self) -> None:
         now = time.time()
         with self._lock:
-            expired = [a for a in self._attempts if not a.persistent and a.expires_at_wall_time <= now and not a.selected and not a.protected and a.state not in {AttemptState.COLLECTING, AttemptState.ENCODING, AttemptState.EXPORTING}]
+            expired = [a for a in self._attempts if not a.persistent and a.expires_at_wall_time <= now and not a.selected and not a.protected and a.decision is not AttemptDecision.REVIEW and a.state not in {AttemptState.COLLECTING, AttemptState.ENCODING, AttemptState.EXPORTING}]
             for attempt in expired:
                 self._delete_locked(attempt)
                 self.event_queue.put(("attempt_deleted", attempt.attempt_id))
@@ -739,7 +742,7 @@ class AttemptManager:
 
     def _enforce_limits_locked(self) -> None:
         def removable() -> Iterable[AttemptSession]:
-            return (a for a in self._attempts if not a.persistent and not a.selected and not a.protected and a.state not in {AttemptState.COLLECTING, AttemptState.ENCODING, AttemptState.EXPORTING})
+            return (a for a in self._attempts if not a.persistent and not a.selected and not a.protected and a.decision is not AttemptDecision.REVIEW and a.state not in {AttemptState.COLLECTING, AttemptState.ENCODING, AttemptState.EXPORTING})
         while len(self._attempts) > self.config.max_attempts:
             victim = next(iter(removable()), None)
             if victim is None: break
@@ -852,7 +855,8 @@ class AttemptManager:
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
             expires = float(data.get("expires_at_wall_time", 0))
-            if not persistent and expires <= now:
+            decision = AttemptDecision(data.get("decision", "Not decided").replace("Pending", "Not decided"))
+            if not persistent and expires <= now and decision is not AttemptDecision.REVIEW:
                 path.unlink(missing_ok=True)
                 video_name = data.get("video")
                 if video_name:
@@ -876,7 +880,7 @@ class AttemptManager:
                 post_seconds=float(data["post_seconds"]),
                 expires_at_wall_time=expires,
                 state=AttemptState.READY,
-                decision=AttemptDecision(data.get("decision", "Not decided").replace("Pending", "Not decided")),
+                decision=decision,
                 decision_wall_time=float(data.get("decision_wall_time", 0.0)),
                 competitor_group=str(data.get("competitor_group", "")),
                 competitor_number=int(data.get("competitor_number", 0)),

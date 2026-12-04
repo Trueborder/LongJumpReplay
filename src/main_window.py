@@ -60,6 +60,7 @@ from .exporter import save_bgr_png
 from .hotkeys import HotkeyRouter
 from .legacy_recording_migration import migrate_legacy_recordings
 from .models import AttemptDecision, AttemptSession, AttemptState, TimelineModel
+from .projection_preview import ProjectionPreview, build_projection_preview
 from .notifications import Notice, NoticeSeverity
 from .performance_monitor import PerformanceMonitor
 from .performance_view import PerformanceView
@@ -255,11 +256,18 @@ class MainWindow:
         self._warning_active = False
         self._assist_warning_attempt_id: int | None = None
         self._automatic_analysis_ids: set[int] = set()
+        self._latest_automatic_pin_id: int | None = None
         self._automatic_events_after_ns = 0
         self._automatic_calibration_suspect = False
         self._top_view_window: TopViewProjectionWindow | None = None
         self._top_view_loading_dialog: ProjectionProgressDialog | None = None
         self._top_view_loading_cancel: Event | None = None
+        self._projection_attempt_id: int | None = None
+        self._projection_requested: tuple[int, int, int, bool] | None = None
+        self._projection_cached: tuple[tuple[int, int, int, bool], ProjectionPreview] | None = None
+        self._projection_revision = 0
+        self._projection_painted = None
+        self._projection_busy = False
         self._takeoff_projection_indices: dict[int, tuple[int, ...]] = {}
         self._takeoff_projection_lock = Lock()
         self._last_source_frame_at = float("-inf")
@@ -736,19 +744,21 @@ class MainWindow:
 
         self.controls = ttk.Frame(self.workspace, style="Toolbar.TFrame", padding=(4, 2))
         self.controls.grid(row=1, column=0, sticky="ew", pady=(4, 0))
-        self.freeze_button = ttk.Button(self.controls, text=self._t("button.freeze"), width=14, style="Primary.TButton", command=self.toggle_freeze)
+        replay_controls = ttk.Frame(self.controls, style="Toolbar.TFrame")
+        replay_controls.pack(fill="x")
+        self.freeze_button = ttk.Button(replay_controls, text=self._t("button.freeze"), width=12, style="Primary.TButton", command=self.toggle_freeze)
         # Freeze and Live are one primary toggle. Keep the old attribute as an
         # alias for integrations, but do not create a second visible button.
         self.live_button = self.freeze_button
-        self.freeze_button.pack(side="left", padx=(0, 12))
-        self.assist_warning_label = ttk.Label(self.controls, textvariable=self.assist_warning_var, style="Warning.TLabel")
+        self.freeze_button.pack(side="left", padx=(0, 6))
+        self.assist_warning_label = ttk.Label(replay_controls, textvariable=self.assist_warning_var, style="Warning.TLabel")
         # Keep the failure notice out of the way until a frozen attempt needs it.
         self.assist_warning_label.pack_forget()
-        self.prev_frame_button = ttk.Button(self.controls, text=self._t("button.previous_frame"), command=lambda: self.step_frame(-1))
+        self.prev_frame_button = ttk.Button(replay_controls, text=self._t("button.previous_frame"), command=lambda: self.step_frame(-1))
         self.prev_frame_button.pack(side="left", padx=1)
-        self.next_frame_button = ttk.Button(self.controls, text=self._t("button.next_frame"), command=lambda: self.step_frame(1))
+        self.next_frame_button = ttk.Button(replay_controls, text=self._t("button.next_frame"), command=lambda: self.step_frame(1))
         self.next_frame_button.pack(side="left", padx=1)
-        self.top_view_button = ttk.Button(self.controls, text=self._t("button.top_view"), command=self.open_top_view_projection)
+        self.top_view_button = ttk.Button(replay_controls, text=self._t("button.top_view"), command=self.open_top_view_projection)
         self.top_view_button.pack(side="left", padx=(1, 8))
 
         self.decision_frame = ttk.Frame(self.controls, style="Toolbar.TFrame")
@@ -758,9 +768,17 @@ class MainWindow:
         self.valid_button.pack(side="left", padx=2)
         self.foul_button = ttk.Button(self.decision_frame, text=self._t("button.foul"), style="JudgeFoul.TButton", command=lambda: self.mark_decision(AttemptDecision.FOUL))
         self.foul_button.pack(side="left", padx=2)
-        self.review_button = ttk.Button(self.decision_frame, text=self._t("button.review"), style="JudgeReview.TButton", command=lambda: self.mark_decision(AttemptDecision.REVIEW))
+        self.review_button = ttk.Button(self.decision_frame, text=self._t("judge.defer_short"), style="JudgeReview.TButton", command=lambda: self.mark_decision(AttemptDecision.REVIEW))
         self.review_button.pack(side="left", padx=2)
-        self.decision_frame.pack(side="left")
+        self.decision_frame.pack(fill="x", pady=(3, 0))
+        self.quick_judge = ttk.Frame(self.controls, style="Toolbar.TFrame")
+        self.quick_judge_thumbnail = ttk.Label(self.quick_judge, style="Muted.TLabel")
+        self.quick_judge_thumbnail.pack(side="left")
+        self.quick_judge_label = ttk.Label(self.quick_judge, style="Muted.TLabel", wraplength=180)
+        self.quick_judge_label.pack(side="left", padx=5)
+        self.quick_judge_button = ttk.Button(self.quick_judge, text=self._t("judge.confirm_valid"),
+            style="JudgeValid.TButton", command=lambda: self._judge_projection_preview(AttemptDecision.VALID, quick=True))
+        self.quick_judge_button.pack(side="left")
 
         self.measurement_frame = ttk.Frame(self.workspace, style="Toolbar.TFrame", padding=(7, 5))
         self.measurement_title_label = ttk.Label(self.measurement_frame, text=self._t("measurement.title"), style="ContextTitle.TLabel")
@@ -844,14 +862,46 @@ class MainWindow:
         self.recordings_tab = ttk.Frame(self.side_notebook, style="Panel.TFrame", padding=(2, 4))
         self.board_tab = ttk.Frame(self.side_notebook, style="Panel.TFrame", padding=(2, 4))
         self.performance_tab = ttk.Frame(self.side_notebook, style="Panel.TFrame", padding=(2, 4))
+        self.projection_tab = ttk.Frame(self.side_notebook, style="Panel.TFrame", padding=(4, 4))
         self.side_notebook.add(self.recordings_tab, text=self._t("captures.title").title())
         self.side_notebook.add(self.board_tab, text=self._t("board.title").title())
         self.side_notebook.add(self.performance_tab, text=self._t("performance.title").title())
+        self.side_notebook.add(self.projection_tab, text=self._t("judge.projection_tab"))
+        self.side_notebook.bind("<<NotebookTabChanged>>", lambda _event: self._refresh_projection_preview())
+        self.projection_status = ttk.Label(self.projection_tab, text=self._t("projection.preview_waiting"),
+                                           style="Muted.TLabel", wraplength=250)
+        self.projection_status.pack(fill="x", pady=(1, 5))
+        projection_actions = ttk.Frame(self.projection_tab, style="Panel.TFrame")
+        projection_actions.pack(side="bottom", fill="x")
+        projection_actions.columnconfigure((0, 1), weight=1)
+        self.projection_buttons = {}
+        for decision, key, style, row, column, span in (
+            (AttemptDecision.VALID, "button.valid", "JudgeValid.TButton", 0, 0, 1),
+            (AttemptDecision.FOUL, "button.foul", "JudgeFoul.TButton", 0, 1, 1),
+            (AttemptDecision.REVIEW, "judge.defer", "JudgeReview.TButton", 1, 0, 2),
+        ):
+            button = ttk.Button(projection_actions, text=self._t(key), style=style,
+                                command=lambda value=decision: self._judge_projection_preview(value))
+            button.grid(row=row, column=column, columnspan=span, sticky="ew", padx=2, pady=2)
+            button.state(["disabled"])
+            self.projection_buttons[decision] = button
+        self.projection_canvas = tk.Canvas(self.projection_tab, width=1, height=1,
+                                           bg=self.palette["video"], highlightthickness=0)
+        self.projection_canvas.pack(fill="both", expand=True)
+        self._projection_canvas_image = self.projection_canvas.create_image(0, 0, anchor="center")
+        self._projection_photo = None
+        self.projection_canvas.bind("<Configure>", lambda _event: self._draw_projection_preview())
         self.performance_view = PerformanceView(
             self.performance_tab, self.performance_monitor, self.palette,
             self.config.general.language,
         )
         self.performance_view.pack(fill="both", expand=True)
+        self.review_only = tk.BooleanVar(value=False)
+        self.review_filter = ttk.Checkbutton(
+            self.recordings_tab, variable=self.review_only, text=self._t("judge.review_count", count=0),
+            command=self._refresh_attempts,
+        )
+        self.review_filter.pack(anchor="w", pady=(0, 4))
 
         self._thumbnail_images: dict[int, ImageTk.PhotoImage] = {}
         self._thumbnail_fallback = ImageTk.PhotoImage(Image.new("RGB", (72, 44), self.palette["surface2"]))
@@ -1872,7 +1922,8 @@ class MainWindow:
     def _refresh_current_try(self) -> None:
         attempts = self.attempts.attempts()
         assignment = self.competition.assignment_for_current(attempts)
-        display_assignment = self._board_next_assignment if self.playback.mode is PlaybackMode.ATTEMPT and self._board_next_assignment else assignment
+        replay = self.attempts.get_attempt(self.playback.attempt_id or -1) if self.playback.mode is PlaybackMode.ATTEMPT else None
+        display_assignment = self._board_next_assignment if replay and not replay.rotation_completed and self._board_next_assignment else assignment
         if assignment:
             limit = self.competition.attempt_limit(assignment.group, assignment.competitor_number)
             self.current_try_var.set(self._t("competition.try", current=assignment.attempt_number, limit=limit))
@@ -1890,6 +1941,13 @@ class MainWindow:
         else:
             self.current_try_var.set(self._t("competition.roster_disabled"))
             self.competition_banner_var.set("")
+        if replay and replay.competitor_number:
+            current = self._t("judge.reviewing", athlete=self._attempt_roster_display(replay))
+            if display_assignment is not None:
+                next_athlete = self.adjudication.athlete_for(display_assignment.group, display_assignment.competitor_number)
+                name = " · ".join(value for value in (next_athlete.bib, next_athlete.name) if value) or str(display_assignment.competitor_number)
+                current += "  |  " + self._t("judge.next_attempt", athlete=name, attempt=display_assignment.attempt_number)
+            self.competition_banner_var.set(current)
         if display_assignment:
             limit = self.competition.attempt_limit(display_assignment.group, display_assignment.competitor_number)
             self.board_target_var.set(
@@ -2037,6 +2095,7 @@ class MainWindow:
     def _open_attempt_from_board(self, attempt_id: int) -> None:
         self._cancel_scheduled_review()
         if self.playback.select_attempt(attempt_id):
+            self._seek_deferred_frame(attempt_id)
             self._selected_action_attempt_id = attempt_id
             self._last_replay_key = None; self.timeline.detail_center_ns = None; self._clear_assist_warning(); self._refresh_attempts()
             self._update_judging_controls()
@@ -2147,7 +2206,9 @@ class MainWindow:
 
     def _refresh_attempts(self) -> None:
         attempts = self.attempts.attempts()
-        visible_attempts = attempts
+        review_count = sum(a.decision is AttemptDecision.REVIEW for a in attempts)
+        self.review_filter.configure(text=self._t("judge.review_count", count=review_count))
+        visible_attempts = [a for a in attempts if a.decision is AttemptDecision.REVIEW] if self.review_only.get() else attempts
         ids = {str(a.attempt_id) for a in visible_attempts}
         for item in self.attempt_tree.get_children():
             if item not in ids: self.attempt_tree.delete(item)
@@ -2160,7 +2221,9 @@ class MainWindow:
         for row_index, attempt in enumerate(reversed(visible_attempts)):
             iid = str(attempt.attempt_id)
             created = time.strftime("%H:%M:%S", time.localtime(attempt.created_wall_time))
-            ttl = "Saved" if attempt.persistent else (self._t("common.open") if attempt.selected else self._format_ttl(attempt.seconds_until_expiry(now)))
+            ttl = self._t("judge.protected") if attempt.decision is AttemptDecision.REVIEW else (
+                "Saved" if attempt.persistent else (self._t("common.open") if attempt.selected else self._format_ttl(attempt.seconds_until_expiry(now)))
+            )
             media = "Saved" if attempt.persistent and attempt.state in {AttemptState.READY, AttemptState.EXPORTED} else self._media_state_display(attempt.state)
             if attempt.quality_warning: media = "⚠ " + media
             group = self._group_display(attempt.competitor_group)[:1] if attempt.competitor_group else "—"
@@ -2180,7 +2243,7 @@ class MainWindow:
             self.thumbnail_worker.request(attempt.attempt_id, attempt.temp_video_path, self._preferred_thumbnail_frame(attempt))
         if selected_id and self.attempt_tree.selection() != (selected_id,):
             self.attempt_tree.selection_set(selected_id); self.attempt_tree.see(selected_id)
-        decided = sum(a.decision in {AttemptDecision.VALID, AttemptDecision.FOUL, AttemptDecision.REVIEW} for a in attempts)
+        decided = sum(a.decision not in {AttemptDecision.NOT_DECIDED, AttemptDecision.REVIEW} for a in attempts)
         summary = self._t("attempts.summary", count=len(attempts), decided=decided) if attempts else self._t("attempts.none")
         self.attempt_summary_var.set(summary)
         self._sync_recording_selection_style()
@@ -2364,8 +2427,17 @@ class MainWindow:
             except Empty: return
             if event == "attempt_created":
                 self._show_message(self._t("message.attempt_pinned", attempt=int(payload)), 4); self._last_attempts_refresh = 0
+                self._refresh_projection_preview(int(payload))
             elif event == "attempt_ready":
                 self._show_message(self._t("message.attempt_ready", attempt=int(payload)), 5); self._last_replay_key = None
+                if int(payload) == self._projection_attempt_id:
+                    self._refresh_projection_preview(retry=True)
+            elif event == "projection_preview":
+                key, preview = payload
+                self._projection_busy = False
+                if key == self._projection_requested:
+                    self._projection_cached = (key, preview)
+                self._refresh_projection_preview()
             elif event == "attempt_exported":
                 attempt_id, path = payload
                 saved_path = str(Path(path).resolve())
@@ -2397,6 +2469,8 @@ class MainWindow:
                 attempt_id, error = payload; self._end_busy(); self._show_message(f"Attempt #{attempt_id:02d} error: {error}", 10)
             elif event == "takeoff_candidate":
                 attempt_id, index, confidence = payload; self._handle_takeoff_candidate(int(attempt_id), int(index), float(confidence))
+                if int(attempt_id) == self._projection_attempt_id:
+                    self._refresh_projection_preview()
             elif event == "takeoff_failed":
                 attempt_id, message = payload
                 detail = str(message)
@@ -2416,6 +2490,7 @@ class MainWindow:
                 self._show_message(f"⚠ {message}", 12, NoticeSeverity.WARNING)
             elif event == "attempts_cleared":
                 self._end_busy(); self._show_message(f"Cleared {int(payload)} temporary recording(s) and the live buffer.", 5)
+                self._refresh_projection_preview()
             elif event == "recording_thumbnail_ready":
                 attempt_id, path = payload
                 try:
@@ -2453,7 +2528,10 @@ class MainWindow:
                 for canvas in self._all_video_canvases(): canvas.set_frame(None)
                 self._set_system_paused_ui()
             elif event == "message": self._show_message(str(payload), 6)
-            elif event in {"attempt_deleted", "attempt_updated", "attempt_selected"}: self._last_attempts_refresh = 0
+            elif event in {"attempt_deleted", "attempt_updated", "attempt_selected"}:
+                self._last_attempts_refresh = 0
+                if payload == self._projection_attempt_id:
+                    self._refresh_projection_preview()
 
     # ------------------------------------------------ durable adjudication
     def _board_reference_state(self) -> BoardReferenceState:
@@ -2959,6 +3037,7 @@ class MainWindow:
         if returning_from_replay:
             self.athlete_timer.reset(); self._update_athlete_timer_display()
         self._refresh_current_try()
+        self._refresh_projection_preview()
         if returning_from_replay:
             log_event(self._logger, "returned_live", rotation_completed=complete_rotation)
         return True
@@ -3041,13 +3120,17 @@ class MainWindow:
         projection.camera_profile = dict(calibration.camera_profile or {})
         self._automatic_calibration_suspect = False
         self._save_config_safely()
+        self._projection_revision += 1
+        self._refresh_projection_preview()
 
     def _save_projection_foul_area(self, foul_area: tuple[tuple[float, float], ...]) -> None:
         if len(foul_area) != 4:
             return
         self.config.top_view_projection.foul_area = [list(point) for point in foul_area]
+        self._projection_revision += 1
         self._sync_calibration_to_canvases()
         self._save_config_safely()
+        self._refresh_projection_preview()
 
     def open_board_calibration(self, startup: bool = False, frame_bgr: np.ndarray | None = None) -> None:
         """Review saved geometry or auto-detect it from the current camera frame."""
@@ -3109,10 +3192,180 @@ class MainWindow:
         d.guide_angle_deg = normalize_guide_angle_deg(math.degrees(math.atan2(float(vector[0]), float(vector[1]))))
         self._sync_calibration_to_canvases()
         self._save_config_safely()
+        self._refresh_projection_preview()
         self._show_message(self._t("calibration.saved"), 5)
 
     def _board_calibration_closed(self) -> None:
         self._board_calibration_wizard = None
+
+    def _projection_index(self, attempt: AttemptSession) -> int:
+        record = self.adjudication.get_for_attempt(attempt) if attempt.decision is AttemptDecision.REVIEW else None
+        indices = (
+            record.selected_frame_index if record else None, attempt.automatic_advisory_frame_index,
+            attempt.takeoff_candidate_index, attempt.freeze_frame_index,
+        )
+        return max(0, min(attempt.frame_count - 1, next(index for index in indices if index is not None)))
+
+    def _can_quick_judge(self, attempt: AttemptSession) -> bool:
+        c = self.config.competition
+        return bool(
+            not self._system_paused and self.playback.mode is PlaybackMode.LIVE
+            and c.enabled and c.decision_controls_enabled and self.config.display.show_decision_controls
+            and self._trial_action_allowed("judging", announce=False)
+            and attempt.attempt_id == self._latest_automatic_pin_id
+            and attempt.automatic_advisory == AdvisoryStatus.VALID.value
+            and attempt.automatic_advisory_frame_index is not None
+            and attempt.decision is AttemptDecision.NOT_DECIDED
+            and attempt.competitor_group == self.competition.current_group()
+            and attempt.competitor_number == self.competition.current_competitor()
+            and not any(
+                item.attempt_id != attempt.attempt_id and item.decision is AttemptDecision.NOT_DECIDED
+                and bool(item.automatic_advisory) and item.competitor_group == attempt.competitor_group
+                and item.competitor_number == attempt.competitor_number
+                for item in self.attempts.attempts()
+            )
+        )
+
+    def _refresh_projection_preview(self, attempt_id: int | None = None, *, retry: bool = False) -> None:
+        if self._closing or not hasattr(self, "projection_tab"):
+            return
+        if attempt_id is not None:
+            self._projection_attempt_id = attempt_id
+        attempt = self.attempts.get_attempt(self._projection_attempt_id or -1)
+        if attempt is None:
+            attempt = next((item for item in reversed(self.attempts.attempts()) if item.frame_count), None)
+            self._projection_attempt_id = attempt.attempt_id if attempt else None
+        visible = self._attempts_pane_added and self.side_notebook.select() == str(self.projection_tab)
+        quick = bool(attempt and self._can_quick_judge(attempt))
+        if not quick and self.quick_judge.winfo_manager():
+            self.quick_judge.pack_forget()
+        if attempt is None or attempt.frame_count <= 0:
+            self._projection_requested = None
+            self._projection_cached = None
+            self.projection_status.configure(text=self._t("projection.preview_waiting"))
+            self._draw_projection_preview()
+            for button in self.projection_buttons.values():
+                button.state(["disabled"])
+            return
+        if not (visible or quick):
+            self._projection_requested = None
+            return
+        index = self._projection_index(attempt)
+        key = (attempt.attempt_id, index, self._projection_revision, visible)
+        self._projection_requested = key
+        cached = self._projection_cached
+        if cached and cached[0][:3] == key[:3] and (cached[0][3] or not visible):
+            if not retry or cached[1].thumbnail is not None:
+                self._show_projection_preview(attempt, cached[1], visible, quick)
+                return
+        if self.quick_judge.winfo_manager():
+            self.quick_judge.pack_forget()
+        if visible:
+            self.projection_status.configure(text=self._t("projection.preview_loading", attempt=attempt.attempt_id))
+            self._draw_projection_preview()
+            for button in self.projection_buttons.values():
+                button.state(["disabled"])
+        if self._projection_busy:
+            return
+        self._projection_busy = True
+        stored = self._stored_top_view_calibration()
+        signature = self._top_view_camera_signature()
+        display = self.config.display
+        roi = (display.board_roi_x, display.board_roi_y, display.board_roi_width, display.board_roi_height)
+        area = tuple(map(tuple, self.config.top_view_projection.foul_area))
+
+        def worker() -> None:
+            try:
+                preview = build_projection_preview(
+                    lambda frame: self.attempts.get_frame(key[0], frame),
+                    key[1], attempt.fps, roi, stored, signature, area, project=key[3],
+                )
+            except Exception:
+                self._logger.exception("Could not build attempt projection preview")
+                preview = ProjectionPreview(index, 0, message_key="projection.preview_needs_calibration")
+            self.event_queue.put(("projection_preview", (key, preview)))
+
+        Thread(target=worker, name="attempt-projection-preview", daemon=True).start()
+
+    def _show_projection_preview(self, attempt: AttemptSession, preview: ProjectionPreview, visible: bool, quick: bool) -> None:
+        label = self._t("projection.preview_attempt", attempt=attempt.attempt_id,
+                        athlete=self._attempt_roster_display(attempt), frame=preview.frame_index + 1)
+        if visible:
+            details = self._decision_display(attempt.decision)
+            if attempt.automatic_advisory and attempt.automatic_advisory_frame_index == preview.frame_index:
+                details += " · " + self._t("judge.auto_advice", result=self._t("assist.automatic." + attempt.automatic_advisory))
+            if preview.message_key:
+                details += "\n" + self._t(preview.message_key)
+            self.projection_status.configure(text=f"{label}\n{details}")
+            self._draw_projection_preview()
+            editable = (
+                preview.image is not None and not self._system_paused
+                and self.config.competition.enabled and self.config.competition.decision_controls_enabled
+                and self.config.display.show_decision_controls
+                and self._trial_action_allowed("judging", announce=False)
+                and (self.playback.mode is PlaybackMode.LIVE or self.playback.attempt_id == attempt.attempt_id)
+            )
+            for button in self.projection_buttons.values():
+                button.state(["!disabled"] if editable else ["disabled"])
+        if quick and preview.thumbnail is not None:
+            self._quick_judge_photo = ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(preview.thumbnail, cv2.COLOR_BGR2RGB)))
+            self.quick_judge_thumbnail.configure(image=self._quick_judge_photo)
+            self.quick_judge_label.configure(text=label)
+            if not self.quick_judge.winfo_manager():
+                self.quick_judge.pack(fill="x", pady=(3, 0))
+
+    def _draw_projection_preview(self) -> None:
+        canvas = self.projection_canvas
+        cached = self._projection_cached
+        image = cached[1].image if cached and cached[0][:3] == (self._projection_requested or ())[:3] else None
+        if image is None:
+            canvas.itemconfigure(self._projection_canvas_image, image="")
+            self._projection_photo = None
+            self._projection_painted = None
+            return
+        width, height = max(1, canvas.winfo_width()), max(1, canvas.winfo_height())
+        paint_key = (id(image), width, height)
+        if paint_key == self._projection_painted:
+            return
+        self._projection_painted = paint_key
+        factor = min(width / image.shape[1], height / image.shape[0])
+        fit = cv2.resize(image, (max(1, round(image.shape[1] * factor)), max(1, round(image.shape[0] * factor))),
+                         interpolation=cv2.INTER_AREA if factor < 1 else cv2.INTER_LINEAR)
+        self._projection_photo = ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(fit, cv2.COLOR_BGR2RGB)))
+        canvas.coords(self._projection_canvas_image, width / 2, height / 2)
+        canvas.itemconfigure(self._projection_canvas_image, image=self._projection_photo)
+
+    def _judge_projection_preview(self, decision: AttemptDecision, *, quick: bool = False) -> None:
+        cached, target = self._projection_cached, self._projection_requested
+        if not cached or not target or cached[0][:3] != target[:3]:
+            return
+        if (quick and cached[1].thumbnail is None) or (not quick and cached[1].image is None):
+            return
+        attempt = self.attempts.get_attempt(target[0])
+        if attempt is None or (quick and not self._can_quick_judge(attempt)):
+            return
+        preview = cached[1]
+        self._judge_projection_frame(attempt.attempt_id, preview.frame_index, preview.timestamp_ns, decision, quick=quick)
+
+    def _judge_projection_frame(self, attempt_id: int, index: int, timestamp_ns: int,
+                                decision: AttemptDecision, *, quick: bool = False) -> bool:
+        if self._system_paused or not self._trial_action_allowed("judging"):
+            return False
+        if not (self.config.competition.enabled and self.config.competition.decision_controls_enabled
+                and self.config.display.show_decision_controls) or self._measurement_record_id:
+            return False
+        if self.playback.mode is not PlaybackMode.LIVE and self.playback.attempt_id != attempt_id:
+            return False
+        was_live = self.playback.mode is PlaybackMode.LIVE
+        if not self.playback.select_attempt(attempt_id, at_freeze=False):
+            return False
+        self._cancel_scheduled_review()
+        self._selected_action_attempt_id = attempt_id
+        self.playback.attempt_frame_index = index
+        self._last_replay_key = None
+        saved = self.mark_decision(decision, frame_timestamp_ns=timestamp_ns, immediate_live=quick or was_live)
+        self._refresh_projection_preview()
+        return saved
 
     def open_top_view_projection(self) -> None:
         if self.playback.mode is not PlaybackMode.ATTEMPT or self.playback.attempt_id is None:
@@ -3206,6 +3459,10 @@ class MainWindow:
             automatic_advisory_confidence=(
                 attempt.automatic_advisory_confidence if advisory_status else None
             ),
+            on_judge_frame=(lambda index, timestamp, decision: self._judge_projection_frame(attempt_id, index, timestamp, decision))
+            if self.config.competition.enabled and self.config.competition.decision_controls_enabled
+            and self.config.display.show_decision_controls and self._trial_action_allowed("judging", announce=False) else None,
+            judge_identity=self._attempt_roster_display(attempt),
         )
         self._top_view_window.open_pending_review()
         result_queue: Queue[tuple[str, object]] = Queue()
@@ -3295,25 +3552,26 @@ class MainWindow:
         if self._displayed_timestamp_ns and self.attempts.add_marker(self.playback.attempt_id, self._displayed_timestamp_ns):
             self._show_message("Marker added.", 3); self._last_timeline_update = 0
 
-    def mark_decision(self, decision: AttemptDecision) -> None:
+    def mark_decision(self, decision: AttemptDecision, *, frame_timestamp_ns: int | None = None,
+                      immediate_live: bool = False) -> bool:
         if not self._trial_action_allowed("judging", announce=False):
-            self._show_message("Competition verdicts are disabled in the evaluation.", 6); return
+            self._show_message("Competition verdicts are disabled in the evaluation.", 6); return False
         if self._system_paused:
-            self._show_message(self._t("system.paused_message"), 5); return
-        if not self.config.competition.decision_controls_enabled and not self.config.display.show_decision_controls: return
+            self._show_message(self._t("system.paused_message"), 5); return False
+        if not self.config.competition.decision_controls_enabled and not self.config.display.show_decision_controls: return False
         if self.playback.mode is not PlaybackMode.ATTEMPT or self.playback.attempt_id is None:
-            self._show_message("Freeze or select an attempt before recording a decision.", 5); return
+            self._show_message("Freeze or select an attempt before recording a decision.", 5); return False
         attempt_id = self.playback.attempt_id
         attempt = self.attempts.get_attempt(attempt_id)
         if attempt is None:
-            return
+            return False
         try:
             record = self._ensure_adjudication_record(attempt)
             record = self.adjudication.record_verdict(
                 record.record_id,
                 decision.value,
                 frame_index=self.playback.attempt_frame_index,
-                frame_timestamp_ns=self._displayed_timestamp_ns,
+                frame_timestamp_ns=self._displayed_timestamp_ns if frame_timestamp_ns is None else frame_timestamp_ns,
                 board_reference=self._board_reference_state(),
             )
             self._durability_blocked_attempt_id = None
@@ -3321,8 +3579,8 @@ class MainWindow:
             self._durability_blocked_attempt_id = attempt_id
             log_event(self._logger, "verdict_storage_failed", attempt_id=attempt_id, error=str(exc))
             self._show_message("Critical: the verdict could not be stored safely. The attempt remains open; retry the verdict.", 12)
-            return
-        if not self.attempts.set_decision(attempt_id, decision): return
+            return False
+        if not self.attempts.set_decision(attempt_id, decision): return False
         self._store_automatic_validation_sample(attempt_id, decision, self.playback.attempt_frame_index)
         log_event(self._logger, "decision_changed", attempt_id=attempt_id, decision=decision.value)
         attempt = self.attempts.get_attempt(attempt_id)
@@ -3339,8 +3597,11 @@ class MainWindow:
         self._show_message(self._t("message.decision_marked", roster=self._attempt_roster_display(attempt) if attempt else f"#{attempt_id:02d}", decision=self._decision_display(decision).upper()), 5)
         if decision is AttemptDecision.VALID and self.config.competition.prompt_distance_after_valid:
             self._show_measurement_strip(record.record_id, continue_attempt_id=attempt_id)
+        elif immediate_live:
+            self._enter_live(complete_rotation=True)
         else:
             self._finish_decision_workflow(attempt_id)
+        return True
 
     def mark_special_result(self, decision: AttemptDecision) -> None:
         if not self._trial_action_allowed("results", announce=False):
@@ -3686,8 +3947,14 @@ class MainWindow:
             return
         self._cancel_scheduled_review()
         if self.playback.select_attempt(attempt_id):
+            self._seek_deferred_frame(attempt_id)
             self._last_replay_key = None; self.timeline.detail_center_ns = None
         self._update_judging_controls()
+
+    def _seek_deferred_frame(self, attempt_id: int) -> None:
+        attempt = self.attempts.get_attempt(attempt_id)
+        if attempt and attempt.decision is AttemptDecision.REVIEW:
+            self.playback.attempt_frame_index = self._projection_index(attempt)
 
     # -------------------------------------------------------- Take-off Assist
     def _store_automatic_validation_sample(self, attempt_id: int, decision: AttemptDecision,
@@ -3770,6 +4037,7 @@ class MainWindow:
             self._durability_blocked_attempt_id = attempt.attempt_id
             log_event(self._logger, "automatic_adjudication_storage_failed", attempt_id=attempt.attempt_id, error=str(exc))
         self._selected_action_attempt_id = attempt.attempt_id
+        self._latest_automatic_pin_id = attempt.attempt_id
         self._automatic_analysis_ids.add(attempt.attempt_id)
         self._show_message(self._t("assist.automatic.analysing", attempt=attempt.attempt_id), 5)
         self._start_automatic_takeoff_analysis(attempt.attempt_id, event.timestamp_ns, calibration)
@@ -4103,7 +4371,8 @@ class MainWindow:
             and self.config.competition.decision_controls_enabled
             and self.config.display.show_decision_controls
         )
-        if show_decisions and not self.decision_frame.winfo_manager(): self.decision_frame.pack(side="left")
+        if show_decisions and not self.decision_frame.winfo_manager():
+            self.decision_frame.pack(fill="x", pady=(3, 0), before=self.quick_judge if self.quick_judge.winfo_manager() else None)
         elif not show_decisions and self.decision_frame.winfo_manager(): self.decision_frame.pack_forget()
         show_board = bool(self.config.competition.enabled and self.config.competition.show_competition_board and self.var_show_board.get())
         tabs = set(self.side_notebook.tabs())
@@ -4277,7 +4546,11 @@ class MainWindow:
         self.not_decided_button.configure(text=self._t("button.not_decided"))
         self.valid_button.configure(text=self._t("button.valid"))
         self.foul_button.configure(text=self._t("button.foul"))
-        self.review_button.configure(text=self._t("button.review"))
+        self.review_button.configure(text=self._t("judge.defer_short"))
+        self.quick_judge_button.configure(text=self._t("judge.confirm_valid"))
+        for decision, key in ((AttemptDecision.VALID, "button.valid"), (AttemptDecision.FOUL, "button.foul"),
+                              (AttemptDecision.REVIEW, "judge.defer")):
+            self.projection_buttons[decision].configure(text=self._t(key))
         self.wizard_button.configure(text=self._t("button.wizard"))
         self.roster_button.configure(text=self._t("menu.edit_roster"))
         self.announcer_frame.configure(text=self._t("announcer.title"))
@@ -4310,11 +4583,13 @@ class MainWindow:
             self.side_notebook.tab(self.recordings_tab, text=self._t("captures.title").title())
             self.side_notebook.tab(self.board_tab, text=self._t("board.title").title())
             self.side_notebook.tab(self.performance_tab, text=self._t("performance.title").title())
+            self.side_notebook.tab(self.projection_tab, text=self._t("judge.projection_tab"))
         except tk.TclError:
             pass
         self._build_menu()
         self._refresh_competitor_selector()
         self._refresh_attempts()
+        self._refresh_projection_preview()
 
     def _schedule_legacy_recording_migration(self) -> None:
         recordings = self.data_paths.recordings

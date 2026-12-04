@@ -123,6 +123,7 @@ class CompetitionWizard(tk.Toplevel):
             "overlay": tk.BooleanVar(self, value=c.next_athlete_overlay),
             "banner": tk.BooleanVar(self, value=c.show_state_banner),
             "distance": tk.BooleanVar(self, value=c.prompt_distance_after_valid),
+            "auto_live": tk.BooleanVar(self, value=c.auto_return_live),
             "wind": tk.BooleanVar(self, value=c.prompt_wind_after_valid),
         }
 
@@ -352,6 +353,7 @@ class CompetitionWizard(tk.Toplevel):
         self._aid_card(parent, "overlay", "wizard.aids.overlay.title", "wizard.aids.overlay.desc")
         self._aid_card(parent, "banner", "wizard.aids.banner.title", "wizard.aids.banner.desc")
         self._aid_card(parent, "distance", "wizard.aids.distance.title", "wizard.aids.distance.desc")
+        ttk.Checkbutton(parent, text=self.tr("judge.wizard_auto_live"), variable=self.vars["auto_live"]).pack(anchor="w", pady=5)
         if bool(self.vars["distance"].get()):
             self._aid_card(parent, "wind", "wizard.aids.wind.title", "wizard.aids.wind.desc")
         if bool(self.vars["require"].get()):
@@ -496,6 +498,7 @@ class CompetitionWizard(tk.Toplevel):
             c.next_athlete_overlay = bool(self.vars["overlay"].get())
             c.show_state_banner = bool(self.vars["banner"].get())
             c.prompt_distance_after_valid = bool(self.vars["distance"].get())
+            c.auto_return_live = bool(self.vars["auto_live"].get())
             c.prompt_wind_after_valid = bool(self.vars["wind"].get()) and c.prompt_distance_after_valid
             self.model.normalize_dependencies()
             self.vars["active_group"].set(c.active_group)

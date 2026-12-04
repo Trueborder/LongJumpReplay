@@ -134,6 +134,8 @@ class BoardCalibrationWizard:
         self.skip_button.pack(side="left")
         self.back_button = ttk.Button(actions, text=self.t("calibration.back_edit"), command=self.edit)
         self.confirm_button = ttk.Button(actions, text=self.t("calibration.confirm"), style="Primary.TButton", command=self.confirm)
+        self.use_saved_button = ttk.Button(actions, text=self.t("judge.use_saved_calibration"),
+                                           style="Primary.TButton", command=self._use_saved)
 
         if previous is not None:
             scale = np.asarray(self.frame_size, np.float32)
@@ -145,6 +147,8 @@ class BoardCalibrationWizard:
                 self.foul_area = [tuple(map(float, point)) for point in np.asarray(foul_band_from_line(line, self.frame_size)) * scale]
             self._previous_board = list(self.board)
             self._previous_foul_area = list(self.foul_area)
+            if len(self.previous_foul_area) == 4:
+                self.use_saved_button.pack(side="left", padx=(0, 6), before=self.preview_button)
             self.status_var.set(self.t("calibration.confirm_previous"))
             self._render()
         else:
@@ -154,6 +158,7 @@ class BoardCalibrationWizard:
         self.window.after(40, self._poll_detection)
 
     def detect(self) -> None:
+        self.use_saved_button.pack_forget()
         self._detect_generation += 1
         generation = self._detect_generation
         self.progress.grid()
@@ -250,6 +255,7 @@ class BoardCalibrationWizard:
         if frame is None or frame.ndim != 3 or frame.size == 0:
             self.status_var.set(self.t("calibration.current_frame_unavailable"))
             return
+        self.use_saved_button.pack_forget()
 
         old_width, old_height = self.frame_size
         new_height, new_width = frame.shape[:2]
@@ -335,6 +341,7 @@ class BoardCalibrationWizard:
             return "break"
         points = self.board if self._drag_layer == "board" else self.foul_area
         points[self._drag_index] = point
+        self.use_saved_button.pack_forget()
         self._render()
         return "break"
 
@@ -345,6 +352,7 @@ class BoardCalibrationWizard:
     def preview(self) -> None:
         if len(self.board) != 4 or len(self.foul_area) != 4:
             return
+        self.use_saved_button.pack_forget()
         self.detect_button.pack_forget(); self.current_frame_button.pack_forget(); self.reset_button.pack_forget(); self.preview_button.pack_forget(); self.skip_button.pack_forget()
         self.confirm_button.pack(side="left", padx=(0, 6)); self.back_button.pack(side="left")
         self.status_var.set(self.t("calibration.preview_help"))
@@ -355,6 +363,20 @@ class BoardCalibrationWizard:
         self.detect_button.pack(side="left", padx=(0, 6)); self.current_frame_button.pack(side="left", padx=(0, 6)); self.reset_button.pack(side="left", padx=(0, 6)); self.preview_button.pack(side="left", padx=(0, 6)); self.skip_button.pack(side="left")
         self.status_var.set(self.t("calibration.adjust_points"))
         self._render()
+
+    def _use_saved(self) -> None:
+        if self.previous is not None and len(self.previous_foul_area) == 4:
+            try:
+                order_board_corners(self._previous_board)
+                order_board_corners(self._previous_foul_area)
+                if np.linalg.norm(np.diff(np.asarray(self.previous.foul_line), axis=0)) < 1e-6:
+                    raise ValueError("Degenerate foul line")
+            except ValueError:
+                self.use_saved_button.pack_forget()
+                self.status_var.set(self.t("calibration.invalid"))
+                return
+            self.on_confirm(self.previous, self.previous_foul_area)
+            self.close()
 
     def confirm(self) -> None:
         try:

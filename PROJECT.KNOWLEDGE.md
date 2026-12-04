@@ -258,6 +258,12 @@
 - A projection preview works with a session-local calibration. Operator edits retain the existing explicit save path. Automatic verdict display is tied to the stored decisive frame.
 - Manual Freeze can reopen a recent automatic pin for the current athlete. An advisory arriving after the operator returns to Live is persisted without changing playback. Real-video and synthetic checks are in `docs/codex/PROJECTION_FREEZE_2026-12-03.md`.
 
+## Judge controls and Projection tab (2026-12-04)
+
+- The Projection tab follows the latest capture and its decisive frame. Only the selected tab requests rectification. A single worker handles the latest requested preview; stale results are discarded on the Tk thread. The live confirmation card reads only a thumbnail and appears for an unambiguous valid advisory of the active athlete.
+- Projection verdicts use the attempt ID, frame index and source timestamp from their own preview. The official verdict remains an explicit judge action. Deferred Review recordings are retained past normal TTL and cache limits and reopen on their recorded review frame.
+- Narrow judging layouts reserve a dedicated verdict row. The competition wizard exposes the existing automatic Live setting. Camera-file and GUI checks are recorded in `docs/codex/JUDGE_PROJECTION_TAB_2026-12-04.md`.
+
 ## EconomySuite player portal (2026-10-05)
 
 - Shared account login selects Pantheon using `?product=economysuite`; its separate dashboard is `/economysuite/*`. Player registration requires email/password without a real-name profile; `/dashboard/*` retains LongJumpReplay setup and licensing behavior.
