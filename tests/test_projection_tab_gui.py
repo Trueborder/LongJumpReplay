@@ -51,6 +51,8 @@ def test_projection_tab_follows_two_attempts_and_defers_the_displayed_frame(tmp_
     app.toggle_attempts_panel()
     app.view_menu.invoke(app._t("judge.projection_tab"))
     assert app.side_notebook.select() == str(app.projection_tab)
+    thumbnail_requests = []
+    monkeypatch.setattr(app.thumbnail_worker, "request", lambda *args: thumbnail_requests.append(args))
     observed = {}
     state = "start"
 
@@ -105,6 +107,10 @@ def test_projection_tab_follows_two_attempts_and_defers_the_displayed_frame(tmp_
             observed["queue"] = app.attempt_tree.get_children()
             app._open_attempt_from_board(first.attempt_id)
             observed["reopened"] = app.playback.attempt_frame_index
+            observed["hidden_thumbnails"] = len(thumbnail_requests)
+            app.side_notebook.select(app.recordings_tab)
+            state = "recordings"
+        elif state == "recordings" and thumbnail_requests:
             app.close()
             return
         root.after(40, drive)
@@ -121,6 +127,8 @@ def test_projection_tab_follows_two_attempts_and_defers_the_displayed_frame(tmp_
     assert observed["progress"] and observed["progress_hidden"]
     assert observed["judging_blocked_in_motion"] and observed["restored_main"]
     assert observed["recording_still_collecting"]
+    assert observed["hidden_thumbnails"] == 0
+    assert thumbnail_requests
     assert min(observed["motion_frames"]) < observed["frame"] < max(observed["motion_frames"])
 
 
@@ -191,7 +199,17 @@ def test_live_auto_valid_and_frozen_auto_switch_use_the_exact_attempt(tmp_path, 
 
 
 
-def test_projection_navigation_interrupts_slomo_and_judges_the_shared_cursor(tmp_path):
+def test_projection_navigation_interrupts_slomo_and_judges_the_shared_cursor(tmp_path, monkeypatch):
+    from src import projection_preview
+
+    prepared = []
+    original_prepare = projection_preview.prepare_board_evidence_renderer
+
+    def prepare(*args, **kwargs):
+        prepared.append(True)
+        return original_prepare(*args, **kwargs)
+
+    monkeypatch.setattr(projection_preview, "prepare_board_evidence_renderer", prepare)
     root, app = _window(tmp_path)
     app.view_menu.invoke(app._t("judge.projection_tab"))
     observed = {}
@@ -220,10 +238,13 @@ def test_projection_navigation_interrupts_slomo_and_judges_the_shared_cursor(tmp
                 attempt = app.attempts.get_attempt(app.playback.attempt_id)
                 target = app.attempts.get_frame(attempt.attempt_id, attempt.freeze_frame_index)
                 observed["seek_index"] = target.frame_index
+                observed["prefetched"] = app._projection_frames.get(target.frame_index)
+                assert observed["prefetched"] is not None
                 app.seek_timeline(target.timestamp_ns)
                 state = "seek"
             else:
                 assert preview.frame_index == observed["seek_index"]
+                assert preview.image is observed["prefetched"].image
                 attempt = app.attempts.get_attempt(app.playback.attempt_id)
                 app.projection_buttons[AttemptDecision.FOUL].invoke()
                 record = app.adjudication.get_for_attempt(attempt)
@@ -239,3 +260,4 @@ def test_projection_navigation_interrupts_slomo_and_judges_the_shared_cursor(tmp
     root.mainloop()
     assert observed["saved"] == observed["expected"]
     assert observed["live"]
+    assert len(prepared) == 1

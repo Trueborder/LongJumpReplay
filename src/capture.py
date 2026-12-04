@@ -338,6 +338,9 @@ class VideoFileSource:
             return cap.read()
         return False, None
 
+    def request_stop(self) -> None:
+        self._closed.set()
+
     def close(self) -> None:
         self._closed.set()
         if self.cap is not None:
@@ -406,7 +409,11 @@ class CaptureEngine:
         self._stop_event.set()
         with self._source_lock:
             source = self._current_source
-        if source is not None:
+        if isinstance(source, VideoFileSource):
+            # FFmpeg can still be inside read(). The capture thread releases
+            # the file in its finally block after reading has stopped.
+            source.request_stop()
+        elif source is not None:
             try:
                 source.close()  # release() usually unblocks DirectShow/MSMF read
             except Exception:

@@ -60,7 +60,9 @@ from .exporter import save_bgr_png
 from .hotkeys import HotkeyRouter
 from .legacy_recording_migration import migrate_legacy_recordings
 from .models import AttemptDecision, AttemptSession, AttemptState, TimelineModel
-from .projection_preview import MOTION_POST_SECONDS, ProjectionPreview, build_projection_preview
+from .projection_preview import (
+    MOTION_POST_SECONDS, ProjectionFrameCache, ProjectionPreview, build_projection_preview, projection_neighbours,
+)
 from .notifications import Notice, NoticeSeverity
 from .performance_monitor import PerformanceMonitor
 from .performance_view import PerformanceView
@@ -261,8 +263,8 @@ class MainWindow:
         self._top_view_loading_dialog: ProjectionProgressDialog | None = None
         self._top_view_loading_cancel: Event | None = None
         self._projection_attempt_id: int | None = None
-        self._projection_requested: tuple[int, int, int, bool] | None = None
-        self._projection_cached: tuple[tuple[int, int, int, bool], ProjectionPreview] | None = None
+        self._projection_requested: tuple[int, int, int, bool, int] | None = None
+        self._projection_cached: tuple[tuple[int, int, int, bool, int], ProjectionPreview] | None = None
         self._projection_motion_job: str | None = None
         self._projection_postroll_job: str | None = None
         self._projection_motion_offset: int | None = None
@@ -272,6 +274,10 @@ class MainWindow:
         self._projection_revision = 0
         self._projection_painted = None
         self._projection_busy = False
+        self._projection_worker_cancel: Event | None = None
+        self._projection_cache_scope: tuple[int, int, int] | None = None
+        self._projection_frames: ProjectionFrameCache | None = None
+        self._projection_warm_key: tuple[int, int] | None = None
         self._takeoff_projection_indices: dict[int, tuple[int, ...]] = {}
         self._takeoff_projection_lock = Lock()
         self._last_source_frame_at = float("-inf")
@@ -900,7 +906,7 @@ class MainWindow:
         self.side_notebook.add(self.board_tab, text=self._t("board.title").title())
         self.side_notebook.add(self.performance_tab, text=self._t("performance.title").title())
         self.side_notebook.add(self.projection_tab, text=self._t("judge.projection_tab"))
-        self.side_notebook.bind("<<NotebookTabChanged>>", lambda _event: self._refresh_projection_preview())
+        self.side_notebook.bind("<<NotebookTabChanged>>", self._workspace_tab_changed)
         self.projection_status = ttk.Label(self.projection_tab, text=self._t("projection.preview_waiting"),
                                            style="Muted.TLabel", wraplength=250)
         self.projection_status.pack(fill="x", pady=(1, 5))
@@ -1316,8 +1322,9 @@ class MainWindow:
                 self._update_status()
             if now - self._last_attempts_refresh >= 1 / max(1, self.config.performance.attempts_refresh_hz):
                 if not self._last_attempts_refresh or self.attempt_tree.get_children() or self.attempts.attempts():
-                    self._refresh_attempts()
-                    self._refresh_current_try()
+                    if self._attempts_pane_added or not self.config.performance.pause_hidden_panels:
+                        self._refresh_attempts(visible_only=True)
+                    self._refresh_current_try(update_sidebar=False)
                 self._last_attempts_refresh = now
         self._telemetry.record_ui_tick(time.perf_counter() - tick_started)
         self._schedule_tick(media_active and not minimized and not suspended)
@@ -1960,7 +1967,7 @@ class MainWindow:
             self.competition_strip.pack_forget()
         self._refresh_current_try()
 
-    def _refresh_current_try(self) -> None:
+    def _refresh_current_try(self, *, update_sidebar: bool = True) -> None:
         attempts = self.attempts.attempts()
         assignment = self.competition.assignment_for_current(attempts)
         replay = self.attempts.get_attempt(self.playback.attempt_id or -1) if self.playback.mode is PlaybackMode.ATTEMPT else None
@@ -2001,8 +2008,9 @@ class MainWindow:
             )
         else:
             self.board_target_var.set(self._t("competition.roster_disabled"))
-        self._refresh_announcer_helper(attempts, assignment)
-        self._refresh_competition_board(attempts, assignment)
+        if update_sidebar:
+            self._refresh_announcer_helper(attempts, assignment)
+            self._refresh_competition_board(attempts, assignment)
 
     def _refresh_announcer_helper(
         self,
@@ -2248,8 +2256,33 @@ class MainWindow:
         }
         return self._t(mapping.get(decision, "status.not_decided"))
 
-    def _refresh_attempts(self) -> None:
+    def _workspace_tab_changed(self, _event: tk.Event) -> None:
+        self._refresh_projection_preview()
+        if hasattr(self, "attempt_tree") and self.side_notebook.select() in {str(self.recordings_tab), str(self.board_tab)}:
+            self._refresh_attempts(visible_only=True)
+
+    def _refresh_attempts(self, *, visible_only: bool = False) -> None:
         attempts = self.attempts.attempts()
+        pause_hidden = self.config.performance.pause_hidden_panels
+        visible_tab = self.side_notebook.select() if self._attempts_pane_added else ""
+        show_recordings = visible_tab == str(self.recordings_tab)
+        if not visible_only or not pause_hidden or show_recordings:
+            self._refresh_recording_rows(attempts, include_thumbnails=show_recordings or not pause_hidden)
+            self._sync_recording_selection_style()
+        decided = sum(a.decision not in {AttemptDecision.NOT_DECIDED, AttemptDecision.REVIEW} for a in attempts)
+        summary = self._t("attempts.summary", count=len(attempts), decided=decided) if attempts else self._t("attempts.none")
+        if summary != self.attempt_summary_var.get():
+            self.attempt_summary_var.set(summary)
+        show_announcer = self._attempts_pane_added and self.config.display.show_announcer_helper
+        show_board = visible_tab == str(self.board_tab)
+        if not visible_only or not pause_hidden or show_announcer or show_board:
+            assignment = self.competition.assignment_for_current(attempts)
+            if not visible_only or not pause_hidden or show_announcer:
+                self._refresh_announcer_helper(attempts, assignment)
+            if not visible_only or not pause_hidden or show_board:
+                self._refresh_competition_board(attempts, assignment)
+
+    def _refresh_recording_rows(self, attempts: list[AttemptSession], *, include_thumbnails: bool) -> None:
         review_count = sum(a.decision is AttemptDecision.REVIEW for a in attempts)
         self.review_filter.configure(text=self._t("judge.review_count", count=review_count))
         visible_attempts = [a for a in attempts if a.decision is AttemptDecision.REVIEW] if self.review_only.get() else attempts
@@ -2284,15 +2317,10 @@ class MainWindow:
             else: self.attempt_tree.insert("", "end", iid=iid, values=values, tags=(tag,), image=image)
             self.attempt_tree.move(iid, "", row_index)
             if attempt.selected: selected_id = iid
-            self.thumbnail_worker.request(attempt.attempt_id, attempt.temp_video_path, self._preferred_thumbnail_frame(attempt))
+            if include_thumbnails:
+                self.thumbnail_worker.request(attempt.attempt_id, attempt.temp_video_path, self._preferred_thumbnail_frame(attempt))
         if selected_id and self.attempt_tree.selection() != (selected_id,):
             self.attempt_tree.selection_set(selected_id); self.attempt_tree.see(selected_id)
-        decided = sum(a.decision not in {AttemptDecision.NOT_DECIDED, AttemptDecision.REVIEW} for a in attempts)
-        summary = self._t("attempts.summary", count=len(attempts), decided=decided) if attempts else self._t("attempts.none")
-        self.attempt_summary_var.set(summary)
-        self._sync_recording_selection_style()
-        self._refresh_announcer_helper(attempts, self.competition.assignment_for_current(attempts))
-        self._refresh_competition_board(attempts, self.competition.assignment_for_current(attempts))
 
     @staticmethod
     def _preferred_thumbnail_frame(attempt: AttemptSession) -> int:
@@ -2482,9 +2510,15 @@ class MainWindow:
                     self.projection_progress.configure(value=value)
             elif event == "projection_preview":
                 key, preview = payload
-                self._projection_busy = False
                 if key == self._projection_requested:
                     self._projection_cached = (key, preview)
+                self._refresh_projection_preview()
+            elif event == "projection_worker_done":
+                frames, warm_key, cancelled = payload
+                self._projection_busy = False
+                self._projection_worker_cancel = None
+                if cancelled and frames is self._projection_frames and warm_key == self._projection_warm_key:
+                    self._projection_warm_key = None
                 self._refresh_projection_preview()
             elif event == "attempt_exported":
                 attempt_id, path = payload
@@ -3256,6 +3290,7 @@ class MainWindow:
             self._projection_attempt_id = attempt_id
         if not (self._attempts_pane_added and self.side_notebook.select() == str(self.projection_tab)):
             self._cancel_projection_postroll_check()
+            self._cancel_projection_worker()
             self._cancel_projection_motion(restore_anchor=True)
             self._projection_requested = None
             self.projection_progress.pack_forget()
@@ -3266,7 +3301,10 @@ class MainWindow:
             self._projection_attempt_id = attempt.attempt_id if attempt else None
         if attempt is None or attempt.frame_count <= 0:
             self._cancel_projection_postroll_check()
+            self._cancel_projection_worker()
             self._cancel_projection_motion()
+            self._projection_frames = None
+            self._projection_cache_scope = None
             self._projection_requested = None
             self._projection_cached = None
             self.projection_status.configure(text=self._t("projection.preview_waiting"))
@@ -3291,46 +3329,86 @@ class MainWindow:
                 self._projection_postroll_job = self.root.after(85, self._check_projection_postroll)
         else:
             self._cancel_projection_postroll_check()
-        key = (attempt.attempt_id, index, self._projection_revision, motion_ready)
+        key = (attempt.attempt_id, index, self._projection_revision, motion_ready, anchor)
         if key != self._projection_requested:
+            self._cancel_projection_worker()
             self._cancel_projection_motion(restore_anchor=True)
         if key != self._projection_requested or not self.projection_progress.winfo_manager():
             self.projection_progress.configure(value=0)
         self._projection_requested = key
+        scope = (attempt.attempt_id, self._projection_revision, anchor)
+        if self._projection_cache_scope != scope or self._projection_frames is None:
+            self._cancel_projection_worker()
+            self._projection_frames = ProjectionFrameCache()
+            self._projection_cache_scope = scope
+            self._projection_warm_key = None
+        frames = self._projection_frames
         cached = self._projection_cached
-        if cached and cached[0] == key and (not retry or cached[1].image is not None):
-            self._show_projection_preview(attempt, cached[1])
-            return
-        self.projection_status.configure(text=self._t("projection.preview_loading", attempt=attempt.attempt_id))
-        self.projection_progress.pack(fill="x", before=self.projection_canvas, pady=(0, 5))
-        self._draw_projection_preview()
-        for button in self.projection_buttons.values():
-            button.state(["disabled"])
-        if self._projection_busy:
+        include_motion = motion_ready and self._projection_played != key[:2]
+        current_preview = cached[1] if cached and cached[0] == key else None
+        if current_preview is None:
+            ready = frames.get(index)
+            if ready is not None and not include_motion:
+                current_preview = ProjectionPreview(index, ready.timestamp_ns, ready.image)
+                self._projection_cached = (key, current_preview)
+        needs_preview = current_preview is None or (retry and current_preview.image is None)
+        if needs_preview:
+            self.projection_status.configure(text=self._t("projection.preview_loading", attempt=attempt.attempt_id))
+            self.projection_progress.pack(fill="x", before=self.projection_canvas, pady=(0, 5))
+            self._draw_projection_preview()
+            for button in self.projection_buttons.values():
+                button.state(["disabled"])
+        else:
+            self._show_projection_preview(attempt, current_preview)
+
+        # Preload the nearest frames first. A cache hit remains usable while
+        # the worker fills the edges of the new playback window.
+        neighbours = projection_neighbours(index, attempt.frame_count, attempt.fps)
+        warm_key = (index, max(neighbours, default=index))
+        missing = frames.missing(neighbours) if self._projection_warm_key != warm_key else ()
+        if self._projection_busy or (not needs_preview and (not missing or current_preview.image is None)):
             return
         self._projection_busy = True
+        cancel = Event()
+        self._projection_worker_cancel = cancel
+        self._projection_warm_key = warm_key
         stored = self._stored_top_view_calibration()
         signature = self._top_view_camera_signature()
         display = self.config.display
         roi = (display.board_roi_x, display.board_roi_y, display.board_roi_width, display.board_roi_height)
         area = tuple(map(tuple, self.config.top_view_projection.foul_area))
-        include_motion = motion_ready and self._projection_played != key[:2]
+
+        def read_frame(position: int):
+            return self.attempts.get_frame(attempt.attempt_id, position)
 
         def worker() -> None:
             try:
-                preview = build_projection_preview(
-                    lambda frame: self.attempts.get_frame(key[0], frame),
-                    index, attempt.fps, roi, stored, signature, area,
-                    on_progress=lambda value: self.event_queue.put(("projection_progress", (key, value))),
-                    include_motion=include_motion,
-                    reference_frame_index=anchor,
-                )
+                if needs_preview:
+                    preview = build_projection_preview(
+                        read_frame, index, attempt.fps, roi, stored, signature, area,
+                        on_progress=lambda value: self.event_queue.put(("projection_progress", (key, value))),
+                        include_motion=include_motion, reference_frame_index=anchor,
+                        frame_cache=frames, stop_requested=cancel.is_set,
+                    )
+                    if not cancel.is_set():
+                        self.event_queue.put(("projection_preview", (key, preview)))
+                for position in missing:
+                    if cancel.is_set():
+                        break
+                    frames.project(read_frame, position)
             except Exception:
                 self._logger.exception("Could not build attempt projection preview")
-                preview = ProjectionPreview(index, 0, message_key="projection.preview_needs_calibration")
-            self.event_queue.put(("projection_preview", (key, preview)))
+                if needs_preview and not cancel.is_set():
+                    preview = ProjectionPreview(index, 0, message_key="projection.preview_needs_calibration")
+                    self.event_queue.put(("projection_preview", (key, preview)))
+            finally:
+                self.event_queue.put(("projection_worker_done", (frames, warm_key, cancel.is_set())))
 
         Thread(target=worker, name="attempt-projection-preview", daemon=True).start()
+
+    def _cancel_projection_worker(self) -> None:
+        if self._projection_worker_cancel is not None:
+            self._projection_worker_cancel.set()
 
     def _show_projection_preview(self, attempt: AttemptSession, preview: ProjectionPreview) -> None:
         self.projection_progress.pack_forget()
@@ -3423,9 +3501,10 @@ class MainWindow:
             offset = self._projection_motion_offset
             image = preview.image if offset is None else preview.motion[offset].image
         if image is None:
-            canvas.itemconfigure(self._projection_canvas_image, image="")
-            self._projection_photo = None
-            self._projection_painted = None
+            if self._projection_painted is not None:
+                canvas.itemconfigure(self._projection_canvas_image, image="")
+                self._projection_photo = None
+                self._projection_painted = None
             return
         width, height = max(1, canvas.winfo_width()), max(1, canvas.winfo_height())
         paint_key = (id(image), width, height)
@@ -5454,6 +5533,7 @@ class MainWindow:
             return
         self._shutdown_retention_plan = retention
         self._closing = True
+        self._cancel_projection_worker()
         self._cancel_projection_postroll_check()
         self._cancel_projection_motion()
         self._automatic_capture_settings = None
