@@ -385,6 +385,7 @@ def test_exit_survives_an_out_of_range_timeline_sash(tmp_path):
 
 def test_showing_timeline_restores_a_usable_height(tmp_path):
     config = AppConfig()
+    config.general.onboarding_completed = True
     config.camera.source_type = 'synthetic'
     config.camera.width, config.camera.height, config.camera.fps = 320, 180, 60
     config.buffer.duration_seconds, config.buffer.max_memory_mb = 2, 256
@@ -394,20 +395,25 @@ def test_showing_timeline_restores_a_usable_height(tmp_path):
     save_config(config, path)
     root = tk.Tk()
     app = MainWindow(root, config, path)
+    app._startup_calibration_opened = True
     result = {}
 
     def hide_then_show():
         app.var_show_timeline.set(False); app.toggle_timeline()
         app.config.display.timeline_height = 100
         app.var_show_timeline.set(True); app.toggle_timeline()
+        inspect(time.monotonic() + 3)
 
-    def inspect():
-        result['height'] = app.timeline_wrap.winfo_height()
+    def inspect(deadline):
+        height = app.timeline_wrap.winfo_height()
+        if height < MIN_TIMELINE_HEIGHT and time.monotonic() < deadline:
+            root.after(50, inspect, deadline)
+            return
+        result['height'] = height
         result['saved_height'] = app.config.display.timeline_height
         app.close()
 
     root.after(500, hide_then_show)
-    root.after(950, inspect)
     root.after(5500, lambda: root.destroy() if root.winfo_exists() else None)
     root.mainloop()
     assert result['height'] >= 140

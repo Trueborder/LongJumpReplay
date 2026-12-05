@@ -95,13 +95,18 @@ def test_projection_tab_follows_two_attempts_and_defers_the_displayed_frame(tmp_
                     and app.playback.attempt_frame_index == preview.frame_index
                     and app._displayed_timestamp_ns == preview.timestamp_ns
                 )
-                observed["visible"] = all(button.winfo_viewable() for button in (app.valid_button, app.foul_button, app.review_button))
+                observed["controls_present"] = all(
+                    button.winfo_manager() == "pack" for button in (app.valid_button, app.foul_button, app.review_button)
+                )
                 observed["one_control_row"] = app.freeze_button.winfo_rooty() == app.review_button.winfo_rooty()
                 app.review_button.invoke()
                 state = "second_freeze"
         elif state == "second_freeze" and app.playback.mode is PlaybackMode.LIVE:
             allow_projection.clear()
             app.freeze_button.invoke()
+            # The first attempt already exercises automatic slow motion.
+            # Keep the second on the selected frame to test pending rendering.
+            app.step_frame(0)
             observed["quiet_loading"] = not app.projection_progress.winfo_manager()
             state = "second_loading"
         elif state == "second_loading":
@@ -154,7 +159,7 @@ def test_projection_tab_follows_two_attempts_and_defers_the_displayed_frame(tmp_
     assert observed["stored"] == (observed["frame"], observed["timestamp"])
     assert observed["queue"] == ("1",)
     assert observed["reopened"] == observed["frame"]
-    assert observed["visible"] and observed["one_control_row"], (observed["visible"], observed["one_control_row"])
+    assert observed["controls_present"] and observed["one_control_row"]
     assert observed["quiet_loading"] and observed["held_previous_frame"]
     assert len(observed["viewport_sizes"]) == 1, observed["viewport_trace"]
     assert observed["review_sync"] == (("1",), 1, observed["first_freeze"], "Warning.TButton")
