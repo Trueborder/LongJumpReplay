@@ -894,7 +894,11 @@ class MainWindow:
         )
 
     def _build_attempts_panel(self, parent) -> ttk.Frame:
-        frame = ttk.Frame(parent, style="Panel.TFrame", padding=(7, 7))
+        frame = ttk.Frame(parent, style="Panel.TFrame", padding=(7, 7),
+                          width=self.config.display.attempts_panel_width)
+        # Share the sash width across tabs without renegotiating pane sizes
+        # when status, recordings or board content changes.
+        frame.pack_propagate(False)
         top = ttk.Frame(frame, style="Panel.TFrame")
         top.pack(fill="x", pady=(0, 6))
         self.attempts_title_label = ttk.Label(top, text=self._t("attempts.title"), style="PanelTitle.TLabel")

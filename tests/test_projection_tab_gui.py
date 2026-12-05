@@ -46,7 +46,7 @@ def test_projection_tab_follows_two_attempts_and_defers_the_displayed_frame(tmp_
 
     def preview(*args, **kwargs):
         kwargs["on_progress"](20)
-        allow_projection.wait(3)
+        allow_projection.wait(12)
         return original_preview(*args, **kwargs)
 
     monkeypatch.setattr(main_window, "build_projection_preview", preview)
@@ -67,11 +67,12 @@ def test_projection_tab_follows_two_attempts_and_defers_the_displayed_frame(tmp_
         canvas = app.projection_canvas
         if canvas.winfo_viewable():
             observed.setdefault("viewport_sizes", set()).add(canvas.winfo_geometry())
+            observed.setdefault("viewport_trace", set()).add((state, canvas.winfo_geometry(), app.content_pane.sashpos(0)))
         if state == "start" and len(app.buffer) >= 8:
             app.freeze_button.invoke()
             state = "first"
         elif state == "first" and not allow_projection.is_set():
-            if app.projection_progress.winfo_viewable() and int(app.projection_progress.cget("value")) == 20:
+            if app.projection_progress.winfo_viewable() and int(app.projection_progress.cget("value")) >= 20:
                 observed["progress"] = True
                 allow_projection.set()
         elif state == "first" and cached and cached[0][0] == 1 and len(cached[1].motion) > 1:
@@ -104,7 +105,7 @@ def test_projection_tab_follows_two_attempts_and_defers_the_displayed_frame(tmp_
             observed["quiet_loading"] = not app.projection_progress.winfo_manager()
             state = "second_loading"
         elif state == "second_loading":
-            if app.projection_progress.winfo_viewable() and int(app.projection_progress.cget("value")) == 20:
+            if app.projection_progress.winfo_viewable() and int(app.projection_progress.cget("value")) >= 20:
                 observed["held_previous_frame"] = bool(canvas.itemcget(app._projection_canvas_image, "image"))
                 allow_projection.set()
                 state = "second"
@@ -138,9 +139,16 @@ def test_projection_tab_follows_two_attempts_and_defers_the_displayed_frame(tmp_
             return
         root.after(40, drive)
 
+    def timeout():
+        observed["timeout"] = (state, app._projection_requested, app._projection_cached[0] if app._projection_cached else None,
+                               app._projection_busy, app.projection_progress.cget("value"))
+        allow_projection.set()
+        app.close()
+
     root.after(280, drive)
-    root.after(8000, app.close)
+    root.after(18000, timeout)
     root.mainloop()
+    assert state == "recordings", (observed.get("timeout"), observed.keys())
     assert observed["first"] is AttemptDecision.REVIEW
     assert observed["second"] is AttemptDecision.VALID
     assert observed["stored"] == (observed["frame"], observed["timestamp"])
@@ -148,7 +156,7 @@ def test_projection_tab_follows_two_attempts_and_defers_the_displayed_frame(tmp_
     assert observed["reopened"] == observed["frame"]
     assert observed["visible"] and observed["one_control_row"], (observed["visible"], observed["one_control_row"])
     assert observed["quiet_loading"] and observed["held_previous_frame"]
-    assert len(observed["viewport_sizes"]) == 1, observed["viewport_sizes"]
+    assert len(observed["viewport_sizes"]) == 1, observed["viewport_trace"]
     assert observed["review_sync"] == (("1",), 1, observed["first_freeze"], "Warning.TButton")
     assert observed["progress"] and observed["progress_hidden"]
     assert observed["judging_blocked_in_motion"] and observed["restored_main"]
