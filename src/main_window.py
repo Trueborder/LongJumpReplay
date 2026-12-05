@@ -2638,8 +2638,8 @@ class MainWindow:
                 if isinstance(payload, TakeoffEvent):
                     self._handle_automatic_takeoff_event(payload)
             elif event == "automatic_takeoff_result":
-                attempt_id, advisory = payload
-                if isinstance(advisory, AutomaticAdvisory):
+                attempt_id, revision, advisory = payload
+                if revision == self._projection_revision and isinstance(advisory, AutomaticAdvisory):
                     self._handle_automatic_takeoff_result(int(attempt_id), advisory)
             elif event == "automatic_takeoff_warning":
                 self._automatic_calibration_suspect = True
@@ -3264,17 +3264,24 @@ class MainWindow:
         projection.camera_profile = dict(calibration.camera_profile or {})
         self._automatic_calibration_suspect = False
         self._save_config_safely()
-        self._projection_revision += 1
+        self._refresh_calibration_revision()
         self._refresh_projection_preview()
 
     def _save_projection_foul_area(self, foul_area: tuple[tuple[float, float], ...]) -> None:
         if len(foul_area) != 4:
             return
         self.config.top_view_projection.foul_area = [list(point) for point in foul_area]
-        self._projection_revision += 1
+        self._refresh_calibration_revision()
         self._sync_calibration_to_canvases()
         self._save_config_safely()
         self._refresh_projection_preview()
+
+    def _refresh_calibration_revision(self) -> None:
+        self._projection_revision += 1
+        self._automatic_capture_settings = None
+        self._automatic_events_after_ns = time.monotonic_ns()
+        self._automatic_analysis_ids.clear()
+        self.automatic_takeoff.reset()
 
     def open_board_calibration(self, startup: bool = False, frame_bgr: np.ndarray | None = None) -> None:
         """Review saved geometry or auto-detect it from the current camera frame."""
@@ -4368,6 +4375,7 @@ class MainWindow:
             self.config.display.board_roi_width, self.config.display.board_roi_height,
         )
         foul_area = tuple(tuple(point) for point in self.config.top_view_projection.foul_area)
+        revision = self._projection_revision
 
         def worker() -> None:
             try:
@@ -4404,14 +4412,13 @@ class MainWindow:
                     packet_index = max(0, min(len(packets) - 1, advisory.frame_index))
                     mapped = self.attempts.frame_index_at_timestamp(attempt_id, packets[packet_index].timestamp_ns)
                     advisory = replace(advisory, frame_index=mapped)
-                self.event_queue.put(("automatic_takeoff_result", (attempt_id, advisory)))
             except Exception as exc:
                 fallback_index = self.attempts.frame_index_at_timestamp(attempt_id, target_timestamp_ns)
                 advisory = AutomaticAdvisory(
                     AdvisoryStatus.REVIEW, 0.0, fallback_index, None, None,
                     f"Automatic analysis failed: {exc}", 0.0,
                 )
-                self.event_queue.put(("automatic_takeoff_result", (attempt_id, advisory)))
+            self.event_queue.put(("automatic_takeoff_result", (attempt_id, revision, advisory)))
 
         Thread(target=worker, name=f"automatic-takeoff-{attempt_id}", daemon=True).start()
 

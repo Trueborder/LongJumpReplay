@@ -304,18 +304,18 @@ def analyse_attempt(packets: Sequence[FramePacket], target_timestamp_ns: int,
             frame_index = anchor if candidate else first.frame_index
             if first.crossing and second.crossing:
                 status, confidence = AdvisoryStatus.FOUL, .90
-                reason = "The planted shoe crosses into the selected foul area."
+                reason = "The planted shoe crosses to the foul side of the calibrated line."
                 reason_key = "assist.automatic.evidence_foul"
             elif first.clear and second.clear:
                 status, confidence = AdvisoryStatus.VALID, .88
-                reason = "The planted shoe is clear of the selected foul area."
+                reason = "The planted shoe stays on the legal side of the calibrated line."
                 reason_key = "assist.automatic.evidence_valid"
             else:
-                reason = "The edge of the planted shoe could not be separated reliably from the foul area."
+                reason = "The edge of the planted shoe could not be separated reliably from the foul line."
                 reason_key = "assist.automatic.evidence_boundary"
         return AutomaticAdvisory(
             status, confidence, frame_index, None, None, reason,
-            (time.perf_counter() - started) * 1000, engine="planted-shoe-foul-area-v1",
+            (time.perf_counter() - started) * 1000, engine="planted-shoe-line-side-v2",
             reason_key=reason_key,
         )
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from queue import Empty, Queue
 from threading import Thread
 import tkinter as tk
@@ -15,6 +16,7 @@ from .i18n import Translator
 from .theme import bind_resize_only, configure_popup
 from .top_view_projection import (
     ProjectionCalibration,
+    camera_legal_normal,
     create_projection_calibration,
     detect_board_corners,
     detect_foul_line,
@@ -71,6 +73,8 @@ class BoardCalibrationWizard:
         self.roi = tuple(float(value) for value in roi)
         self.camera_signature = camera_signature
         self.previous = previous
+        self.legal_side_flipped = previous.legal_side_flipped if previous else False
+        self._preview_calibration: ProjectionCalibration | None = None
         self.previous_foul_area = tuple(tuple(float(value) for value in point) for point in previous_foul_area)
         self.on_confirm, self.on_close = on_confirm, on_close
         self.current_frame_provider = current_frame_provider
@@ -133,6 +137,7 @@ class BoardCalibrationWizard:
         self.skip_button = ttk.Button(actions, text=self.t("calibration.skip"), command=self.skip)
         self.skip_button.pack(side="left")
         self.back_button = ttk.Button(actions, text=self.t("calibration.back_edit"), command=self.edit)
+        self.swap_sides_button = ttk.Button(actions, text=self.t("calibration.swap_sides"), command=self.swap_sides)
         self.confirm_button = ttk.Button(actions, text=self.t("calibration.confirm"), style="Primary.TButton", command=self.confirm)
         self.use_saved_button = ttk.Button(actions, text=self.t("judge.use_saved_calibration"),
                                            style="Primary.TButton", command=self._use_saved)
@@ -241,6 +246,7 @@ class BoardCalibrationWizard:
         if self._previous_board and self._previous_foul_area:
             self.board = list(self._previous_board)
             self.foul_area = list(self._previous_foul_area)
+            self.legal_side_flipped = self.previous.legal_side_flipped if self.previous else False
             self.status_var.set(self.t("calibration.confirm_previous"))
             self._render()
 
@@ -291,9 +297,10 @@ class BoardCalibrationWizard:
             return None
         return ((x - left) / max(1.0, right - left) * self.frame_size[0], (y - top) / max(1.0, bottom - top) * self.frame_size[1])
 
-    def _render(self, preview: bool = False) -> None:
+    def _render(self) -> None:
         if self._closed:
             return
+        calibration = self._preview_calibration
         self.canvas.delete("all")
         cw, ch = max(300, self.canvas.winfo_width()), max(220, self.canvas.winfo_height())
         scale = min((cw - 16) / self.frame_size[0], (ch - 16) / self.frame_size[1])
@@ -303,22 +310,53 @@ class BoardCalibrationWizard:
         self._photo = ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(shown, cv2.COLOR_BGR2RGB)))
         self.canvas.create_image(left, top, image=self._photo, anchor="nw")
         self._bounds = (left, top, left + rw, top + rh)
+        boundary = None
         for layer, points, colour in (("board", self.board, "#f5bd4f"), ("foul", self.foul_area, "#ff6675")):
             if len(points) != 4:
                 continue
             outline = points
-            if preview and layer == "foul":
-                line = foul_line_from_area_px(points, self.board)
+            if calibration is not None and layer == "foul":
+                line = np.asarray(calibration.foul_line, np.float32) * self.frame_size
                 outline = curved_foul_outline(self.frame, np.asarray(points, np.float32), np.asarray(line, np.float32))
+                boundary = outline[:-2] if len(outline) > 4 else line
             coords = [value for point in outline for value in self._frame_to_canvas(point)]
-            self.canvas.create_polygon(*coords, outline=colour, fill="", width=1 if preview else 2)
-            if not preview:
+            self.canvas.create_polygon(*coords, outline=colour, fill="", width=1 if calibration else 2)
+            if calibration is None:
                 for index, point in enumerate(points):
                     x, y = self._frame_to_canvas(point)
                     self.canvas.create_oval(x - 6, y - 6, x + 6, y + 6, fill=colour, outline="#111722", width=1)
                     self.canvas.create_text(x + 9, y - 8, text=str(index + 1), fill=colour, anchor="sw")
+        if calibration is not None and boundary is not None:
+            self._draw_sides(calibration, boundary)
+
+    def _draw_sides(self, calibration: ProjectionCalibration, boundary: np.ndarray) -> None:
+        line = np.asarray(calibration.foul_line, np.float32) * self.frame_size
+        normal = camera_legal_normal(calibration, self.frame_size)
+        midpoint = line.mean(axis=0)
+        coords = [value for point in boundary for value in self._frame_to_canvas(point)]
+        self.canvas.create_line(*coords, fill="#ffffff", width=2, tags=("judging_line",))
+        fractions = (.01, .05, .2, .35, .5, .65, .8, .95, .99)
+        samples = np.asarray([(x, y) for x in fractions for y in fractions]) * self.frame_size
+        distances = (samples - midpoint) @ normal
+        for side, key, colour in (
+            (1, "calibration.legal_side", "#35d39a"),
+            (-1, "calibration.foul_side", "#ff6675"),
+        ):
+            target = midpoint + side * normal * min(self.frame_size) * .22
+            visible = samples[side * distances > 0]
+            if not len(visible):
+                continue
+            point = min(visible, key=lambda sample: np.linalg.norm(sample - target))
+            x, y = self._frame_to_canvas(point)
+            label = self.canvas.create_text(x, y, text=self.t(key), fill=colour,
+                                            font=("Segoe UI Semibold", 11), tags=(key,))
+            x0, y0, x1, y1 = self.canvas.bbox(label)
+            backing = self.canvas.create_rectangle(x0 - 5, y0 - 3, x1 + 5, y1 + 3, fill="#111722", outline=colour)
+            self.canvas.tag_lower(backing, label)
 
     def _press(self, event) -> str:
+        if self._preview_calibration is not None:
+            return "break"
         point = self._canvas_to_frame(event.x, event.y)
         if point is None:
             return "break"
@@ -349,17 +387,38 @@ class BoardCalibrationWizard:
         self._drag_layer, self._drag_index = "", None
         return "break"
 
-    def preview(self) -> None:
+    def preview(self, calibration: ProjectionCalibration | None = None) -> None:
         if len(self.board) != 4 or len(self.foul_area) != 4:
             return
+        try:
+            if calibration is None:
+                foul_line = foul_line_from_area_px(self.foul_area, self.board)
+                calibration = create_projection_calibration(
+                    self.board, foul_line, self.frame_size, self.camera_signature, self.previous,
+                )
+            calibration = replace(calibration, legal_side_flipped=self.legal_side_flipped)
+            camera_legal_normal(calibration, self.frame_size)
+        except (ValueError, cv2.error):
+            self.status_var.set(self.t("calibration.invalid"))
+            return
+        self._preview_calibration = calibration
         self.use_saved_button.pack_forget()
         self.detect_button.pack_forget(); self.current_frame_button.pack_forget(); self.reset_button.pack_forget(); self.preview_button.pack_forget(); self.skip_button.pack_forget()
-        self.confirm_button.pack(side="left", padx=(0, 6)); self.back_button.pack(side="left")
+        self.back_button.pack(side="left", padx=(0, 6))
+        self.swap_sides_button.pack(side="left", padx=(0, 6))
+        self.confirm_button.pack(side="left")
         self.status_var.set(self.t("calibration.preview_help"))
-        self._render(preview=True)
+        self._render()
+
+    def swap_sides(self) -> None:
+        if self._preview_calibration is not None:
+            self.legal_side_flipped = not self.legal_side_flipped
+            self._preview_calibration = replace(self._preview_calibration, legal_side_flipped=self.legal_side_flipped)
+            self._render()
 
     def edit(self) -> None:
-        self.back_button.pack_forget(); self.confirm_button.pack_forget()
+        self._preview_calibration = None
+        self.back_button.pack_forget(); self.swap_sides_button.pack_forget(); self.confirm_button.pack_forget()
         self.detect_button.pack(side="left", padx=(0, 6)); self.current_frame_button.pack(side="left", padx=(0, 6)); self.reset_button.pack(side="left", padx=(0, 6)); self.preview_button.pack(side="left", padx=(0, 6)); self.skip_button.pack(side="left")
         self.status_var.set(self.t("calibration.adjust_points"))
         self._render()
@@ -375,20 +434,11 @@ class BoardCalibrationWizard:
                 self.use_saved_button.pack_forget()
                 self.status_var.set(self.t("calibration.invalid"))
                 return
-            self.on_confirm(self.previous, self.previous_foul_area)
-            self.close()
+            self.preview(self.previous)
 
     def confirm(self) -> None:
-        try:
-            foul_line = foul_line_from_band(
-                np.asarray(self.foul_area, np.float32) / np.asarray(self.frame_size, np.float32),
-                self.frame_size,
-                self.board,
-            )
-            calibration = create_projection_calibration(self.board, foul_line, self.frame_size, self.camera_signature, self.previous)
-        except (ValueError, cv2.error):
-            self.edit()
-            self.status_var.set(self.t("calibration.invalid"))
+        calibration = self._preview_calibration
+        if calibration is None:
             return
         normalized_band = np.asarray(self.foul_area, np.float32) / np.asarray(self.frame_size, np.float32)
         self.on_confirm(calibration, tuple((float(x), float(y)) for x, y in normalized_band))

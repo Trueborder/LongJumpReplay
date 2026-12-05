@@ -39,11 +39,42 @@ def test_saved_calibration_must_be_previewed_before_confirmation():
     wizard.preview()
     root.update()
     assert wizard.confirm_button.winfo_manager() == "pack"
+    legal = wizard.canvas.find_withtag("calibration.legal_side")[0]
+    foul = wizard.canvas.find_withtag("calibration.foul_side")[0]
+    assert wizard.canvas.coords(legal)[0] > wizard.canvas.coords(foul)[0]
+    wizard.swap_sides_button.invoke()
+    wizard.window.geometry("900x650")
+    root.update()
+    legal = wizard.canvas.find_withtag("calibration.legal_side")[0]
+    foul = wizard.canvas.find_withtag("calibration.foul_side")[0]
+    assert wizard.canvas.coords(legal)[0] < wizard.canvas.coords(foul)[0]
     wizard.confirm()
     root.update()
     assert len(confirmed) == 1
     assert len(confirmed[0][1]) == 4
+    assert confirmed[0][0].legal_side_flipped
     assert closed == [True]
+    root.destroy()
+
+
+def test_using_saved_points_still_previews_and_preserves_saved_side():
+    root = tk.Tk()
+    ThemeManager(root).apply("dark")
+    frame = np.zeros((180, 320, 3), dtype=np.uint8)
+    previous = ProjectionCalibration(
+        ((.2, .2), (.8, .2), (.8, .8), (.2, .8)), ((.7, .2), (.7, .8)),
+        legal_side_flipped=True,
+    )
+    band = ((.7, .2), (.8, .2), (.8, .8), (.7, .8))
+    confirmed = []
+    wizard = BoardCalibrationWizard(root, DARK, "cs", frame, (.2, .2, .6, .6), "camera", previous, band,
+                                    lambda calibration, _area: confirmed.append(calibration), lambda: None)
+    root.update()
+    wizard.use_saved_button.invoke()
+    assert confirmed == []
+    assert wizard.canvas.find_withtag("calibration.foul_side")
+    wizard.confirm_button.invoke()
+    assert confirmed == [previous]
     root.destroy()
 
 

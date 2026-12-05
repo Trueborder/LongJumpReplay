@@ -47,7 +47,7 @@ def test_temporal_consensus_can_advise_foul(monkeypatch) -> None:
     assert result.signed_clearance_cm is not None and result.signed_clearance_cm < 0
 
 
-def _analyse_shoe(monkeypatch, changes, *, candidate=None, reverse_area=False):
+def _analyse_shoe(monkeypatch, changes, *, candidate=None, reverse_area=False, flip_sides=False):
     packets = _packets(25)
     background = np.full((120, 200, 3), (55, 85, 145), np.uint8)
     background[18:103, 30:136] = (220, 220, 205)
@@ -59,6 +59,7 @@ def _analyse_shoe(monkeypatch, changes, *, candidate=None, reverse_area=False):
     calibration = ProjectionCalibration(
         ((.15, .15), (.68, .15), (.68, .85), (.15, .85)),
         ((.68, .15), (.68, .85)),
+        legal_side_flipped=flip_sides,
     )
     area = ((.68, .15), (.79, .15), (.79, .85), (.68, .85))
     if reverse_area:
@@ -79,6 +80,12 @@ def test_foul_area_confirms_shoe_contact_across_adjacent_frames(monkeypatch) -> 
     result = _analyse_shoe(monkeypatch, {12: _shoe(149), 13: _shoe(149)}, reverse_area=True)
     assert result.status is AdvisoryStatus.FOUL
     assert result.frame_index == 12
+
+
+def test_confirmed_foul_side_includes_shoe_beyond_the_marker_band(monkeypatch) -> None:
+    changes = {12: _shoe(188), 13: _shoe(188)}
+    assert _analyse_shoe(monkeypatch, changes).status is AdvisoryStatus.FOUL
+    assert _analyse_shoe(monkeypatch, changes, flip_sides=True).status is AdvisoryStatus.VALID
 
 
 def test_valid_shoe_does_not_inherit_the_dark_strip(monkeypatch) -> None:

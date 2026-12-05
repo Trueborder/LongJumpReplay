@@ -13,3 +13,11 @@ Freeze opens a recent, undecided automatic pin for the current athlete instead o
 - Windowed synthetic startup verified the Freeze button and the Space shortcut. The pipeline self-test captured, froze, exported and shut down without remaining workers.
 - The complete desktop test suite passed 322 tests.
 - The feature was tested locally. The available recording covers a single camera angle. No new installer, production update or physical-camera verification was performed.
+
+## Confirming the sides of the take-off line
+
+The startup preview and the saved-setup shortcut now show the legal side in green and the foul side in red. Swap the labels if the camera is facing the other way and confirm the calibration. The choice is stored with the existing camera calibration. Editing and cancelling preserve the saved orientation unless a new choice is confirmed.
+
+Auto Detect checks shoe pixels against the calibrated side of the line, including past a thin marker strip. The line follows the supported local curvature. Projection measurements use the same orientation and late Auto Detect results from an older calibration are discarded. The detector now identifies this path as `planted-shoe-line-side-v2`.
+
+The startup dialog saved its orientation successfully and the 25 FPS camera file produced the annotated Foul and Valid in three consecutive runs. In one earlier replay, the valid attempt stayed undecided with a Review advisory. The representative release dataset still needs more camera setups and visibility conditions.

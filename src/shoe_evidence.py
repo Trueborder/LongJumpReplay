@@ -6,10 +6,10 @@ from typing import Callable, Sequence
 import cv2
 import numpy as np
 
-from .board_geometry import curved_foul_mask
+from .board_geometry import curved_foul_outline
 from .models import FramePacket
 from .motion_segmentation import shoe_foreground_mask
-from .top_view_projection import ProjectionCalibration
+from .top_view_projection import ProjectionCalibration, camera_legal_normal
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,7 +39,7 @@ def find_planted_shoe(
     *,
     required_index: int | None = None,
 ) -> tuple[ShoeEvidence, ShoeEvidence] | None:
-    """Find a compact, stable shoe and its actual foreground at the foul polygon."""
+    """Find a stable shoe and check its foreground against the calibrated line."""
     window = [i for i, packet in enumerate(packets) if start_ns <= packet.timestamp_ns <= end_ns]
     if len(window) < 2:
         return None
@@ -78,11 +78,19 @@ def find_planted_shoe(
     reference = np.median(
         [frame_at(i)[top:bottom, left:right] for i in sample_indices], axis=0,
     ).astype(np.uint8)
-    foul_mask = curved_foul_mask(reference, local_foul, line - offset)
+    legal_normal = camera_legal_normal(calibration, (width, height))
+    local_line = line - offset
+    outline = curved_foul_outline(reference, local_foul, local_line)
+    y, x = np.ogrid[:shape[0], :shape[1]]
+    x, y = x - local_line[0, 0], y - local_line[0, 1]
+    clearance = x * legal_normal[0] + y * legal_normal[1]
+    if len(outline) > 4:
+        boundary_points = outline[:-2] - local_line[0]
+        position = x * along[0] + y * along[1]
+        clearance -= np.interp(position, boundary_points @ along, boundary_points @ legal_normal)
     tolerance = max(1, round(width / 480))
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * tolerance + 1, 2 * tolerance + 1))
-    interior = cv2.erode(foul_mask, kernel)
-    boundary = cv2.dilate(foul_mask, kernel)
+    interior = (clearance < -tolerance).astype(np.uint8)
+    boundary = (clearance <= tolerance).astype(np.uint8)
     gap = max(2, round(shoe_scale * .065))
     join = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * gap + 1, 2 * gap + 1))
 
@@ -125,7 +133,7 @@ def find_planted_shoe(
             if pixels < max(16, area * .30):
                 continue
             crossing_pixels = cv2.countNonZero(visible & interior[region])
-            # Confirm a crossing with changed pixels inside the polygon. The
+            # Confirm a crossing with changed pixels past the judging line. The
             # region joined to associate shoe parts supplies no crossing pixels.
             crossing = crossing_pixels >= max(5, pixels * .008)
             clipped = x <= 1 or x + w >= shape[1] - 1 or y + h >= shape[0] - 1

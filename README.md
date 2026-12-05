@@ -195,6 +195,8 @@ Restore Defaults                       Apply   Apply & Close   Cancel
 
 ## Board calibration
 
+In startup calibration or **View → Board calibration**, open **Preview** or **Review saved setup**. The take-off line separates the green legal side from the red foul side. Use **Swap legal and foul sides** if the run-up is on the red side, then confirm. Auto Detect and projection measurements use the saved orientation.
+
 The digital take-off line can be moved and rotated. A separate board ROI can be drawn for Board Detail and Take-off Assist.
 
 - drag the line centre to move it;
@@ -203,7 +205,7 @@ The digital take-off line can be moved and rotated. A separate board ROI can be 
 - Shift-drag creates a board ROI;
 - drag the ROI or its corner to reposition/resize it.
 
-Under **Settings → Take-off**, choose **Off**, **Manual Freeze**, or **Auto Detect**. Manual Freeze seeks to the likely take-off frame after the operator freezes the replay. Auto Detect uses the confirmed board calibration. It records clear Valid attempts from Live and opens possible fouls and uncertain events for review. While reviewing, a new take-off opens its own replay and awaits a manual verdict.
+Under **Settings → Board & Take-off Assist**, choose **Off**, **Manual Freeze**, or **Auto Detect**. Manual Freeze seeks to the likely take-off frame after the operator freezes the replay. Auto Detect uses the confirmed calibration and opens the detected attempt in replay. When automatic verdicts and judging are enabled, clear Valid or Foul results are saved and uncertain detections remain for review.
 
 A saved manual verdict returns to Live. Optional distance and wind can be entered there. **View → Projection** opens the latest attempt's top-down preview and shows progress while it loads. The tab shares the selected frame with the main replay during quarter-speed playback, frame stepping, and scrubbing. After the take-off sequence, both views hold the verdict frame.
 

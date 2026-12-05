@@ -377,6 +377,36 @@ def corrected_projection_calibration(calibration: ProjectionCalibration, frame_s
     return replace(calibration, board_corners=tuple(map(tuple, board.tolist())), foul_line=tuple(map(tuple, foul.tolist())), camera_profile=None)
 
 
+def camera_legal_normal(calibration: ProjectionCalibration, frame_size: tuple[int, int]) -> np.ndarray:
+    """Return a unit normal in camera pixels pointing to the calibrated legal side."""
+    scale = np.asarray(frame_size, np.float32)
+    line = np.asarray(calibration.foul_line, np.float32) * scale
+    direction = line[1] - line[0]
+    length = float(np.linalg.norm(direction))
+    if length <= 1e-6:
+        raise ValueError("Foul-line endpoints must be different")
+    normal = np.asarray((-direction[1], direction[0]), np.float32) / length
+    midpoint = line.mean(axis=0)
+    probe = midpoint + normal * min(6.0, length * .1)
+    corrected = corrected_projection_calibration(calibration, frame_size)
+    probe = undistort_points_for_projection((probe,), frame_size, calibration)
+    pad_points = project_points_to_pad(
+        np.vstack((np.asarray(corrected.foul_line, np.float32) * scale, probe)),
+        corrected.board_corners, frame_size,
+    )
+    if not np.isfinite(pad_points).all():
+        raise ValueError("Invalid take-off line projection")
+    length_cm = calibration.pad_length_cm or STANDARD_BOARD_LENGTH_CM
+    width_cm = calibration.pad_width_cm or STANDARD_BOARD_WIDTH_CM
+    metric_probe, (first, second) = _board_metric_transform(pad_points[2:], pad_points[:2], length_cm, width_cm)
+    direction = second - first
+    board_delta = np.asarray((length_cm / 2, width_cm / 2), np.float32) - first
+    probe_delta = metric_probe[0] - first
+    board_is_positive = direction[0] * board_delta[1] - direction[1] * board_delta[0] >= 0
+    probe_is_positive = direction[0] * probe_delta[1] - direction[1] * probe_delta[0] >= 0
+    return normal if (board_is_positive == probe_is_positive) != calibration.legal_side_flipped else -normal
+
+
 def detect_board_corners(frame: np.ndarray, roi: Sequence[float] | None = None, *, allow_partial: bool = True) -> tuple[tuple[float, float], ...] | None:
     """Find a light board using colour context, geometry and its dark strip."""
     started = time.perf_counter()
