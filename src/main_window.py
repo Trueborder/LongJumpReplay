@@ -272,13 +272,15 @@ class MainWindow:
         self._projection_navigation_attempt_id: int | None = None
         self._projection_live_index: int | None = None
         self._projection_fade_job: str | None = None
+        self._projection_loading_job: str | None = None
         self._projection_live_since: float | None = None
         self._manual_takeoff_scan_id: int | None = None
         self._projection_revision = 0
         self._projection_painted = None
+        self._projection_display_image: np.ndarray | None = None
         self._projection_busy = False
         self._projection_worker_cancel: Event | None = None
-        self._projection_cache_scope: tuple[int, int, int] | None = None
+        self._projection_cache_scope: tuple[int, int] | None = None
         self._projection_frames: ProjectionFrameCache | None = None
         self._projection_warm_key: tuple[int, int] | None = None
         self._takeoff_projection_indices: dict[int, tuple[int, ...]] = {}
@@ -909,10 +911,18 @@ class MainWindow:
         self.side_notebook.add(self.performance_tab, text=self._t("performance.title").title())
         self.side_notebook.add(self.projection_tab, text=self._t("judge.projection_tab"))
         self.side_notebook.bind("<<NotebookTabChanged>>", self._workspace_tab_changed)
-        self.projection_status = ttk.Label(self.projection_tab, text=self._t("projection.preview_waiting"),
-                                           style="Muted.TLabel", wraplength=250)
+        self.projection_status = tk.Label(
+            self.projection_tab, text=self._t("projection.preview_waiting"),
+            bg=self.palette["surface"], fg=self.palette["muted"],
+            width=1, height=5, anchor="nw", justify="left", borderwidth=0, padx=0, pady=0,
+        )
         self.projection_status.pack(fill="x", pady=(1, 5))
-        self.projection_progress = ttk.Progressbar(self.projection_tab, mode="determinate", maximum=100)
+        self.projection_status.bind("<Configure>", lambda event: self.projection_status.configure(wraplength=event.width))
+        progress_space = ttk.Frame(self.projection_tab, style="Panel.TFrame")
+        self.projection_progress = ttk.Progressbar(progress_space, mode="determinate", maximum=100)
+        # Keep the native progress bar's space reserved so loading cannot move the image.
+        progress_space.configure(height=self.projection_progress.winfo_reqheight())
+        progress_space.pack(fill="x", pady=(0, 5))
         self.projection_canvas = tk.Canvas(self.projection_tab, width=1, height=1,
                                            bg=self.palette["video"], highlightthickness=0)
         self.projection_canvas.pack(fill="both", expand=True)
@@ -3365,7 +3375,7 @@ class MainWindow:
             self._cancel_projection_worker()
             self._cancel_projection_motion(restore_anchor=True)
             self._projection_requested = None
-            self.projection_progress.pack_forget()
+            self._set_projection_loading()
             return
         attempt = self.attempts.get_attempt(self._projection_target_attempt_id() or -1)
         if attempt is None:
@@ -3381,7 +3391,7 @@ class MainWindow:
             self._projection_requested = None
             self._projection_cached = None
             self.projection_status.configure(text=self._t("projection.preview_waiting"))
-            self.projection_progress.pack_forget()
+            self._set_projection_loading()
             self._draw_projection_preview()
             return
         anchor = self._projection_index(attempt)
@@ -3404,13 +3414,13 @@ class MainWindow:
         else:
             self._cancel_projection_postroll_check()
         key = (attempt.attempt_id, index, self._projection_revision, motion_ready, anchor)
-        if key != self._projection_requested:
+        request_changed = key != self._projection_requested
+        if request_changed:
             self._cancel_projection_worker()
             self._cancel_projection_motion(restore_anchor=True)
-        if key != self._projection_requested or not self.projection_progress.winfo_manager():
             self.projection_progress.configure(value=0)
         self._projection_requested = key
-        scope = (attempt.attempt_id, self._projection_revision, anchor)
+        scope = (attempt.attempt_id, self._projection_revision)
         if self._projection_cache_scope != scope or self._projection_frames is None:
             self._cancel_projection_worker()
             self._projection_frames = ProjectionFrameCache()
@@ -3427,8 +3437,12 @@ class MainWindow:
                 self._projection_cached = (key, current_preview)
         needs_preview = current_preview is None or (retry and current_preview.image is None)
         if needs_preview:
-            self.projection_status.configure(text=self._t("projection.preview_loading", attempt=attempt.attempt_id))
-            self.projection_progress.pack(fill="x", before=self.projection_canvas, pady=(0, 5))
+            if request_changed or (self._projection_loading_job is None and not self.projection_progress.winfo_manager()):
+                holding = self._projection_display_image is not None
+                label = self._t("projection.preview_loading", attempt=attempt.attempt_id)
+                if holding:
+                    label += "\n" + self._t("projection.preview_holding")
+                self._set_projection_loading(label, defer=holding)
             self._draw_projection_preview()
         else:
             self._show_projection_preview(attempt, current_preview)
@@ -3459,7 +3473,7 @@ class MainWindow:
                     preview = build_projection_preview(
                         read_frame, index, attempt.fps, roi, stored, signature, area,
                         on_progress=lambda value: self.event_queue.put(("projection_progress", (key, value))),
-                        include_motion=include_motion, reference_frame_index=anchor,
+                        include_motion=include_motion, reference_frame_index=attempt.freeze_frame_index,
                         frame_cache=frames, stop_requested=cancel.is_set,
                     )
                     if not cancel.is_set():
@@ -3482,8 +3496,21 @@ class MainWindow:
         if self._projection_worker_cancel is not None:
             self._projection_worker_cancel.set()
 
+    def _set_projection_loading(self, label: str | None = None, *, defer: bool = False) -> None:
+        if self._projection_loading_job is not None:
+            self.root.after_cancel(self._projection_loading_job)
+            self._projection_loading_job = None
+        if label is None:
+            self.projection_progress.place_forget()
+        elif defer and not self.projection_progress.winfo_manager():
+            # Brief cache misses keep the existing frame and caption together.
+            self._projection_loading_job = self.root.after(150, self._set_projection_loading, label)
+        else:
+            self.projection_status.configure(text=label)
+            self.projection_progress.place(relwidth=1, relheight=1)
+
     def _show_projection_preview(self, attempt: AttemptSession, preview: ProjectionPreview) -> None:
-        self.projection_progress.pack_forget()
+        self._set_projection_loading()
         motion_key = (attempt.attempt_id, preview.frame_index)
         if self.playback.mode is PlaybackMode.ATTEMPT and len(preview.motion) > 1 and self._projection_played != motion_key:
             self._projection_played = motion_key
@@ -3568,18 +3595,24 @@ class MainWindow:
         if not self._projection_is_visible():
             return
         cached = self._projection_cached
-        image = None
         if cached and cached[0] == self._projection_requested:
             preview = cached[1]
             offset = self._projection_motion_offset
-            image = preview.image if offset is None else preview.motion[offset].image
+            self._projection_display_image = preview.image if offset is None else preview.motion[offset].image
+        elif self._projection_requested is None:
+            self._projection_display_image = None
+        # A newer request may still be decoding. Keep the last painted frame
+        # on screen until its replacement has arrived.
+        image = self._projection_display_image
         if image is None:
             if self._projection_painted is not None:
                 canvas.itemconfigure(self._projection_canvas_image, image="")
                 self._projection_photo = None
                 self._projection_painted = None
             return
-        width, height = max(1, canvas.winfo_width()), max(1, canvas.winfo_height())
+        width, height = canvas.winfo_width(), canvas.winfo_height()
+        if width <= 1 or height <= 1:
+            return
         grayscale = 0.0
         if self.playback.mode is PlaybackMode.LIVE and self.config.top_view_projection.grayscale_when_live:
             elapsed = time.monotonic() - self._projection_live_since if self._projection_live_since is not None else .18
@@ -3596,9 +3629,10 @@ class MainWindow:
         if grayscale:
             grey = cv2.cvtColor(cv2.cvtColor(fit, cv2.COLOR_BGR2GRAY), cv2.COLOR_GRAY2BGR)
             fit = grey if grayscale == 1 else cv2.addWeighted(fit, 1 - grayscale, grey, grayscale, 0)
-        self._projection_photo = ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(fit, cv2.COLOR_BGR2RGB)))
+        photo = ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(fit, cv2.COLOR_BGR2RGB)), master=canvas)
         canvas.coords(self._projection_canvas_image, width / 2, height / 2)
-        canvas.itemconfigure(self._projection_canvas_image, image=self._projection_photo)
+        canvas.itemconfigure(self._projection_canvas_image, image=photo)
+        self._projection_photo = photo
 
     def _redraw_projection_fade(self) -> None:
         self._projection_fade_job = None
@@ -4743,6 +4777,9 @@ class MainWindow:
             self.competition_board.apply_palette(self.palette)
         if hasattr(self, "performance_view"):
             self.performance_view.apply_palette(self.palette)
+        if hasattr(self, "projection_status"):
+            self.projection_status.configure(bg=self.palette["surface"], fg=self.palette["muted"])
+            self.projection_canvas.configure(bg=self.palette["video"])
         self._style_all_menus()
         self._refresh_attempts(); self._update_video_labels()
         self._update_athlete_timer_display()
@@ -5617,6 +5654,7 @@ class MainWindow:
         self._cancel_projection_worker()
         self._cancel_projection_postroll_check()
         self._cancel_projection_motion()
+        self._set_projection_loading()
         if self._projection_fade_job is not None:
             self.root.after_cancel(self._projection_fade_job)
             self._projection_fade_job = None

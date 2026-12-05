@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from bisect import bisect_left
 from collections import OrderedDict
 from dataclasses import replace
 import json
@@ -538,7 +539,8 @@ class AttemptManager:
             ok, frame = cap.read()
             if not ok:
                 return MediaFrame(None, 0, index, attempt.frame_count, attempt.fps)
-            timestamp = attempt.start_timestamp_ns + int(index / max(1.0, attempt.fps) * 1e9)
+            timestamps = attempt.capture_timestamps_ns
+            timestamp = timestamps[index] if timestamps else attempt.start_timestamp_ns + int(index / max(1.0, attempt.fps) * 1e9)
             cached[index] = (frame, timestamp)
             while len(cached) > self.DECODE_CACHE_FRAMES:
                 cached.popitem(last=False)
@@ -553,6 +555,11 @@ class AttemptManager:
             if attempt.packets:
                 # Binary search is unnecessary at <= 5000 packets and avoids a dependency.
                 return min(range(len(attempt.packets)), key=lambda i: abs(attempt.packets[i].timestamp_ns - timestamp_ns))
+            timestamps = attempt.capture_timestamps_ns
+            if timestamps:
+                right = min(bisect_left(timestamps, timestamp_ns), len(timestamps) - 1)
+                left = max(0, right - 1)
+                return left if timestamp_ns - timestamps[left] <= timestamps[right] - timestamp_ns else right
             # Frames already viewed can still have their original capture time
             # after encoding, even when the average MP4 FPS maps it one frame off.
             cached = self._frame_cache.get(attempt_id, {})
@@ -663,6 +670,9 @@ class AttemptManager:
                 attempt.state = AttemptState.READY
                 attempt.media_start_timestamp_ns = packets[0].timestamp_ns
                 attempt.media_end_timestamp_ns = packets[-1].timestamp_ns
+                # The MP4 uses an average frame rate. Keep source times so
+                # the main replay and its prefetched projection stay aligned.
+                attempt.capture_timestamps_ns = tuple(packet.timestamp_ns for packet in packets)
                 attempt.packets.clear()  # the durable MP4 now owns the large payload
                 self._write_metadata_locked(attempt)
                 pending = self._pending_exports.pop(attempt_id, None)

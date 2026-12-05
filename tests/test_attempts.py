@@ -26,7 +26,8 @@ def test_attempt_is_pinned_then_encoded_and_exported(tmp_path, jpeg_frame):
     ring = TimeRingBuffer(3, 256)
     base = time.monotonic_ns()
     for i in range(31):
-        ring.append(base + i * 20_000_000, jpeg, 160, 90)
+        gap = 120_000_000 if i >= 25 else 0
+        ring.append(base + i * 20_000_000 + gap, jpeg, 160, 90)
     config = AttemptsConfig(pre_seconds=.4, post_seconds=.2, retention_minutes=1, max_attempts=4, max_cache_gb=.2)
     events = Queue()
     manager = AttemptManager(ring, config, ExportConfig(), tmp_path / 'cache', events)
@@ -38,7 +39,7 @@ def test_attempt_is_pinned_then_encoded_and_exported(tmp_path, jpeg_frame):
 
     # Advance the rolling buffer beyond post-roll. The copied pre-roll survives.
     for i in range(31, 50):
-        ring.append(base + i * 20_000_000, jpeg, 160, 90)
+        ring.append(base + i * 20_000_000 + 120_000_000, jpeg, 160, 90)
         time.sleep(.002)
     ready = _wait_for(manager, attempt.attempt_id, {AttemptState.READY, AttemptState.ERROR})
     assert ready and ready.state is AttemptState.READY, ready.error if ready else 'missing'
@@ -46,6 +47,10 @@ def test_attempt_is_pinned_then_encoded_and_exported(tmp_path, jpeg_frame):
     assert ready.temp_video_path and ready.temp_video_path.exists()
     media = manager.get_frame(ready.attempt_id, ready.freeze_frame_index)
     assert media.frame_bgr is not None
+    assert media.timestamp_ns == ready.freeze_timestamp_ns
+    before_gap_ns = base + 24 * 20_000_000
+    before_gap_index = manager.frame_index_at_timestamp(ready.attempt_id, before_gap_ns)
+    assert manager.get_frame(ready.attempt_id, before_gap_index).timestamp_ns == before_gap_ns
 
     exports = tmp_path / 'exports'
     assert manager.request_export(ready.attempt_id, exports)

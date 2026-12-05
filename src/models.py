@@ -129,6 +129,7 @@ class AttemptSession:
     automatic_advisory_reason: str = ""
     automatic_advisory_engine: str = ""
     automatic_analysis_ms: float = 0.0
+    capture_timestamps_ns: tuple[int, ...] = ()
 
     @property
     def start_timestamp_ns(self) -> int:

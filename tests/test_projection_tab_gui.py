@@ -18,7 +18,7 @@ def _window(tmp_path):
     config.general.onboarding_completed = True
     config.camera.source_type = "synthetic"
     config.camera.width, config.camera.height, config.camera.fps = 320, 180, 60
-    config.display.window_geometry = "1050x690"
+    config.display.window_geometry = "1400x800"
     config.display.fullscreen = False
     config.competition.boys_competitors = 3
     config.competition.girls_enabled = False
@@ -64,6 +64,9 @@ def test_projection_tab_follows_two_attempts_and_defers_the_displayed_frame(tmp_
     def drive():
         nonlocal state
         cached = app._projection_cached
+        canvas = app.projection_canvas
+        if canvas.winfo_viewable():
+            observed.setdefault("viewport_sizes", set()).add(canvas.winfo_geometry())
         if state == "start" and len(app.buffer) >= 8:
             app.freeze_button.invoke()
             state = "first"
@@ -96,8 +99,15 @@ def test_projection_tab_follows_two_attempts_and_defers_the_displayed_frame(tmp_
                 app.review_button.invoke()
                 state = "second_freeze"
         elif state == "second_freeze" and app.playback.mode is PlaybackMode.LIVE:
+            allow_projection.clear()
             app.freeze_button.invoke()
-            state = "second"
+            observed["quiet_loading"] = not app.projection_progress.winfo_manager()
+            state = "second_loading"
+        elif state == "second_loading":
+            if app.projection_progress.winfo_viewable() and int(app.projection_progress.cget("value")) == 20:
+                observed["held_previous_frame"] = bool(canvas.itemcget(app._projection_canvas_image, "image"))
+                allow_projection.set()
+                state = "second"
         elif (state == "second" and cached and cached[0][0] == 2
               and app.valid_button.instate(["!disabled"])):
             app.valid_button.invoke()
@@ -128,7 +138,7 @@ def test_projection_tab_follows_two_attempts_and_defers_the_displayed_frame(tmp_
             return
         root.after(40, drive)
 
-    root.after(40, drive)
+    root.after(280, drive)
     root.after(8000, app.close)
     root.mainloop()
     assert observed["first"] is AttemptDecision.REVIEW
@@ -136,7 +146,9 @@ def test_projection_tab_follows_two_attempts_and_defers_the_displayed_frame(tmp_
     assert observed["stored"] == (observed["frame"], observed["timestamp"])
     assert observed["queue"] == ("1",)
     assert observed["reopened"] == observed["frame"]
-    assert observed["visible"] and observed["one_control_row"]
+    assert observed["visible"] and observed["one_control_row"], (observed["visible"], observed["one_control_row"])
+    assert observed["quiet_loading"] and observed["held_previous_frame"]
+    assert len(observed["viewport_sizes"]) == 1, observed["viewport_sizes"]
     assert observed["review_sync"] == (("1",), 1, observed["first_freeze"], "Warning.TButton")
     assert observed["progress"] and observed["progress_hidden"]
     assert observed["judging_blocked_in_motion"] and observed["restored_main"]
@@ -275,6 +287,12 @@ def test_projection_navigation_interrupts_slomo_and_judges_the_shared_cursor(tmp
     def drive():
         nonlocal state
         cached = app._projection_cached
+        if app.projection_canvas.winfo_viewable() and app._projection_photo is not None:
+            bounds = app.projection_canvas.bbox(app._projection_canvas_image)
+            observed.setdefault("image_bounds", set()).add(bounds)
+        if state in {"step", "seek"}:
+            observed["cursor"] = (app.playback.attempt_frame_index, app._displayed_timestamp_ns,
+                                  cached[1].frame_index if cached else None, cached[1].timestamp_ns if cached else None)
         if state == "start" and len(app.buffer) >= 12:
             app.step_frame(-1)
             assert app.playback.mode is PlaybackMode.LIVE
@@ -336,12 +354,13 @@ def test_projection_navigation_interrupts_slomo_and_judges_the_shared_cursor(tmp
                 return
         root.after(30, drive)
 
-    root.after(40, drive)
+    root.after(280, drive)
     root.after(8000, app.close)
     root.mainloop()
-    assert state == "done", (state, observed.keys())
+    assert state == "done", (state, observed.get("cursor"))
     assert observed["saved"] == observed["expected"]
     assert observed["live"]
     assert observed["grayscale"] and observed["color_option"]
     assert observed["isolated"] and observed["hidden"]
+    assert len(observed["image_bounds"]) == 1, observed["image_bounds"]
     assert len(prepared) == 1
