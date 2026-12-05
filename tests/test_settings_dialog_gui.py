@@ -1,12 +1,24 @@
 import tkinter as tk
 from tkinter import ttk
 import math
+import time
+from threading import Event
+
+import pytest
 
 from src import __version__
 from src.config import AppConfig
 from src.camera_devices import CameraDevice
 from src.settings_dialog import SettingsDialog
 from src.theme import COMPACT_UI_RATIO, ThemeManager
+
+
+def _wait_for(root, condition):
+    deadline = time.monotonic() + 2
+    while not condition() and time.monotonic() < deadline:
+        root.update()
+        time.sleep(.005)
+    assert condition()
 
 
 def test_category_settings_dialog_builds_all_pages(monkeypatch):
@@ -53,13 +65,14 @@ def test_category_settings_dialog_builds_all_pages(monkeypatch):
     assert dialog.camera_file_browse_button.instate(["disabled"])
     source_combos = [widget for _card, widget, _desc in dialog._setting_rows if isinstance(widget, ttk.Combobox) and "camera" in tuple(widget.cget("values"))]
     assert source_combos and "synthetic" not in tuple(source_combos[0].cget("values"))
-    assert tuple(dialog.camera_device_combo.cget("values")) == ("0 · Lenovo Built-in", "1 · OBS Virtual Camera")
+    _wait_for(root, lambda: tuple(dialog.camera_device_combo.cget("values")) ==
+              ("0 · Lenovo Built-in", "1 · OBS Virtual Camera"))
     dialog._vars["camera_device_choice"].set("1 · OBS Virtual Camera")
     assert dialog._vars["device"].get() == 1
-    dialog._load_low_resource_mode()
+    dialog._choose_performance_preset("quiet")
     assert dialog._vars["preview_hz"].get() == 20
-    assert dialog._vars["store_nth"].get() == 2
-    assert dialog._vars["buffer_memory"].get() == 1024
+    assert dialog._vars["store_nth"].get() == 1
+    assert dialog._vars["buffer_memory"].get() == AppConfig().buffer.max_memory_mb
     general_rows = [
         (entry["card"], entry["widget"], next(desc for card, _widget, desc in dialog._setting_rows if card is entry["card"]))
         for entry in dialog._search_entries if entry["page"] == "general"
@@ -119,6 +132,9 @@ def test_camera_file_source_can_be_typed_or_chosen(monkeypatch, tmp_path):
     assert str(dialog.camera_device_combo.cget("state")) == "disabled"
     assert str(dialog.camera_file_entry.cget("state")) == "normal"
     assert dialog.camera_file_browse_button.instate(["!disabled"])
+    assert dialog.camera_width_entry.instate(["disabled"])
+    assert dialog.camera_height_entry.instate(["disabled"])
+    assert dialog.camera_fps_entry.instate(["disabled"])
 
     dialog.camera_file_browse_button.invoke()
     assert dialog._vars["file_path"].get() == str(chosen)
@@ -164,6 +180,7 @@ def test_saving_general_settings_preserves_camera_and_recording_quality(monkeypa
         assert updated.buffer == config.buffer
         assert updated.attempts.temp_codec == config.attempts.temp_codec
         assert updated.export == config.export
+        assert set(dialog._page_builders) == set(dialog._pages) - {"general"}
     finally:
         dialog.destroy()
         root.destroy()
@@ -220,3 +237,117 @@ def test_licence_page_shows_diagnostics_and_copies_safe_summary(monkeypatch):
     assert "machine_id" not in summary
     assert dialog.copy_support_button.instate(["!disabled"])
     dialog.destroy(); root.destroy()
+
+
+
+def test_settings_judging_is_independent_and_footer_does_not_shift(monkeypatch):
+    def unexpected_scan(_index):
+        raise AssertionError("Opening Judging should not scan cameras")
+
+    monkeypatch.setattr("src.settings_dialog.enumerate_camera_devices", unexpected_scan)
+    root = tk.Tk()
+    dialog = SettingsDialog(root, AppConfig(), lambda _: None)
+    try:
+        dialog.geometry("720x460")
+        dialog._show_page("judging")
+        root.update()
+        baseline = (dialog.restore_button.winfo_x(), dialog.apply_button.winfo_x())
+        dialog._vars["evidence_raw"].set(False)
+        root.update_idletasks()
+        assert baseline == (dialog.restore_button.winfo_x(), dialog.apply_button.winfo_x())
+        assert not dialog._apply_vars().export.evidence_save_raw
+        assert "camera_recording" in dialog._page_builders
+    finally:
+        dialog.destroy()
+        root.destroy()
+
+
+def test_settings_camera_probe_leaves_tabs_and_search_responsive(monkeypatch):
+    scanning, release = Event(), Event()
+
+    def camera_list(_index):
+        scanning.set()
+        release.wait(2)
+        return [CameraDevice(0, "Test camera")]
+
+    monkeypatch.setattr("src.settings_dialog.enumerate_camera_devices", camera_list)
+    root = tk.Tk()
+    dialog = SettingsDialog(root, AppConfig(), lambda _: None)
+    try:
+        dialog._show_page("camera_recording")
+        assert scanning.wait(.5)
+        dialog._show_page("judging")
+        dialog.search_var.set("FOURCC")
+        _wait_for(root, lambda: bool(dialog._search_result_rows))
+        assert not release.is_set()
+        assert len(dialog._search_result_rows) == 1
+        dialog._open_selected_search_result()
+        assert dialog._current_page == "advanced"
+        release.set()
+        _wait_for(root, lambda: dialog._vars["camera_device_choice"].get() == "0 · Test camera")
+        assert not dialog._dirty
+    finally:
+        release.set()
+        dialog.destroy()
+        root.destroy()
+
+
+
+def test_settings_roster_refreshes_from_inputs_and_preserves_selection():
+    root = tk.Tk()
+    dialog = SettingsDialog(root, AppConfig(), lambda _: None)
+    try:
+        dialog._show_page("competition")
+        root.update()
+        tree = dialog.roster_tree
+        tree.selection_set("Boys:3")
+        dialog._vars["boys_count"].set(12)
+        dialog._vars["girls_enabled"].set(False)
+        dialog._vars["default_tries"].set(5)
+        root.update_idletasks()
+        assert len(tree.get_children()) == 12
+        assert tree.selection() == ("Boys:3",)
+        assert tree.set("Boys:12", "tries") == "5"
+        dialog.override_var.set(4)
+        dialog._apply_roster_override()
+        assert dialog._apply_vars().competition.attempts_overrides["Boys:3"] == 4
+        dialog._clear_roster_override()
+        assert "Boys:3" not in dialog._apply_vars().competition.attempts_overrides
+    finally:
+        dialog.destroy()
+        root.destroy()
+
+
+def test_settings_performance_preset_preserves_pending_evidence_quality():
+    root = tk.Tk()
+    dialog = SettingsDialog(root, AppConfig(), lambda _: None)
+    try:
+        dialog._show_page("advanced")
+        dialog._vars["jpeg_quality"].set(94)
+        dialog._choose_performance_preset("quiet")
+        updated = dialog._apply_vars()
+        assert updated.buffer.jpeg_quality == 94
+        assert updated.buffer.store_every_nth_frame == 1
+        assert updated.performance.preview_refresh_hz == 20
+        assert "board_assist" in dialog._page_builders
+    finally:
+        dialog.destroy()
+        root.destroy()
+
+
+
+def test_settings_shuttle_button_mapping_rejects_duplicate_actions():
+    root = tk.Tk()
+    dialog = SettingsDialog(root, AppConfig(), lambda _: None)
+    try:
+        dialog._show_page("workspace_controls")
+        dialog.shuttle_vars[1].set("hold_playback")
+        dialog.shuttle_vars[2].set("hold_playback")
+        with pytest.raises(ValueError, match="only one button"):
+            dialog._apply_vars()
+        dialog.shuttle_vars[2].set("none")
+        dialog.shuttle_vars[5].set("none")
+        assert dialog._apply_vars().shuttle.button_map["hold_playback"] == 1
+    finally:
+        dialog.destroy()
+        root.destroy()

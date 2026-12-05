@@ -12,9 +12,20 @@ from src.playback import PlaybackMode
 def test_capture_warning_is_compact_for_the_status_row():
     app = object.__new__(MainWindow)
     app.config = SimpleNamespace(camera=SimpleNamespace(fps=120))
-    stats = SimpleNamespace(captured_frames=100, capture_fps=80.2, queue_drops=3, last_error="")
+    stats = SimpleNamespace(captured_frames=100, capture_fps=80.2, queue_drops=3, last_error="", target_fps=120)
 
     assert app._compact_capture_warning(stats) == "! LOW FPS 80/120 | DROPS 3"
+
+
+def test_file_playback_warning_uses_file_rate_even_with_higher_camera_setting():
+    app = object.__new__(MainWindow)
+    app.config = SimpleNamespace(camera=SimpleNamespace(fps=120, source_type="file"))
+    stats = SimpleNamespace(captured_frames=100, capture_fps=25.1, queue_drops=0, last_error="", target_fps=25)
+
+    assert app._capture_quality_warning(stats) == ""
+    assert app._compact_capture_warning(stats) == ""
+    stats.capture_fps = 18.0
+    assert app._compact_capture_warning(stats) == "! LOW FPS 18/25"
 
 
 def test_takeoff_failure_notice_is_visible_only_for_the_active_frozen_attempt():
@@ -233,7 +244,7 @@ def test_gui_attempt_marker_export_and_clean_shutdown(tmp_path):
     assert not app.capture.is_running
 
 
-def test_resizable_panes_start_with_visible_video_and_timeline(tmp_path):
+def test_startup_respects_hidden_panes_and_can_restore_timeline(tmp_path):
     config = AppConfig()
     config.camera.source_type = 'synthetic'
     config.camera.width, config.camera.height, config.camera.fps = 320, 180, 60
@@ -252,27 +263,33 @@ def test_resizable_panes_start_with_visible_video_and_timeline(tmp_path):
     app = MainWindow(root, config, path)
     sizes = {}
 
-    def inspect():
-        sizes['video'] = app.video_host.winfo_height()
-        sizes['timeline'] = app.timeline_wrap.winfo_height()
-        sizes['timeline_hint'] = app.timeline_hint_label.winfo_height()
-        sizes['status'] = app.status_bar.winfo_height()
-        sizes['replay_width'] = app.replay_canvas.winfo_width()
-        sizes['view_flags'] = (
+    def inspect_hidden():
+        sizes["hidden_flags"] = (
             app.var_show_attempts.get(), app.var_show_board.get(), app.var_show_timeline.get(),
             app.var_show_live.get(), app.var_show_status.get(),
         )
+        sizes["hidden_widgets"] = [app._attempts_pane_added, app._timeline_pane_added,
+                                   bool(app.live_canvas.winfo_manager()), bool(app.status_bar.winfo_manager())]
+        app.var_show_timeline.set(True)
+        app.toggle_timeline()
+
+    def inspect_visible():
+        sizes["video"] = app.video_host.winfo_height()
+        sizes["timeline"] = app.timeline_wrap.winfo_height()
+        sizes["timeline_hint"] = app.timeline_hint_label.winfo_height()
+        sizes["replay_width"] = app.replay_canvas.winfo_width()
         app.close()
 
-    root.after(700, inspect)
+    root.after(350, inspect_hidden)
+    root.after(800, inspect_visible)
     root.after(5500, lambda: root.destroy() if root.winfo_exists() else None)
     root.mainloop()
-    assert sizes['video'] > 250
-    assert 140 <= sizes['timeline'] <= 190
-    assert sizes['timeline_hint'] <= 2
-    assert sizes['status'] >= 20
-    assert sizes['replay_width'] > 400
-    assert sizes['view_flags'] == (True, True, True, True, True)
+    assert sizes["hidden_flags"] == (False, False, False, False, False)
+    assert sizes["hidden_widgets"] == [False] * 4
+    assert sizes["video"] > 250
+    assert 143 <= sizes["timeline"] <= 190
+    assert sizes["timeline_hint"] <= 2
+    assert sizes["replay_width"] > 400
 
 
 def test_withdrawn_startup_waits_for_real_geometry_before_positioning_timeline(tmp_path):
@@ -474,3 +491,70 @@ def test_idle_workspace_draws_video_and_timeline_when_a_source_arrives(monkeypat
     finally:
         app.close()
         root.mainloop()
+
+
+
+def test_settings_fullscreen_applies_without_restarting_other_input(monkeypatch, tmp_path):
+    config = AppConfig()
+    config.camera.source_type = "synthetic"
+    config.camera.width, config.camera.height, config.camera.fps = 320, 180, 60
+    config.display.fullscreen = False
+    root = tk.Tk()
+    app = MainWindow(root, config, tmp_path / "config.json")
+    app._startup_calibration_opened = True
+    shuttle = app.shuttle
+    calls = []
+
+    def drive():
+        dialog = app.open_settings()
+        dialog._vars["fullscreen"].set(True)
+        dialog._show_page("board_assist")
+        dialog._vars["guide_enabled"].set(True)
+        dialog._vars["guide_width"].set(4)
+        dialog.apply_close_button.invoke()
+        calls.append((bool(root.attributes("-fullscreen")), app.shuttle is shuttle))
+        assert app.replay_canvas.guide_enabled and app.replay_canvas.guide_width_px == 4
+        dialog = app.open_settings()
+        dialog._vars["fullscreen"].set(False)
+        dialog.apply_close_button.invoke()
+        calls.append((bool(root.attributes("-fullscreen")), app.shuttle is shuttle))
+        app.close()
+
+    root.after(100, drive)
+    root.after(5000, app.close)
+    root.mainloop()
+    assert calls == [(True, True), (False, True)]
+
+
+def test_settings_restart_waits_for_confirmed_shutdown(monkeypatch, tmp_path):
+    from src.session_storage import RetentionPlan
+
+    config = AppConfig()
+    config.camera.source_type = "synthetic"
+    config.camera.width, config.camera.height, config.camera.fps = 320, 180, 60
+    root = tk.Tk()
+    app = MainWindow(root, config, tmp_path / "config.json")
+    app._startup_calibration_opened = True
+    launched = []
+    after_cancel = []
+
+    def spawn(command, **_kwargs):
+        launched.append((command[-2:], app.capture.is_running))
+
+    monkeypatch.setattr("src.main_window.subprocess.Popen", spawn)
+
+    def drive():
+        settings = app.open_settings()
+        root.after(100, lambda: root.grab_current().destroy())
+        app.restart_now(1)
+        after_cancel.append(root.grab_current() is settings)
+        assert not launched and not app._closing
+        monkeypatch.setattr(app, "_show_shutdown_dialog", lambda: RetentionPlan())
+        app.restart_now(1)
+        assert not launched and app._closing
+
+    root.after(100, drive)
+    root.after(6000, root.destroy)
+    root.mainloop()
+    assert after_cancel == [True]
+    assert launched == [(["--startup-camera-index", "1"], False)]

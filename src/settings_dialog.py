@@ -2,15 +2,17 @@ from __future__ import annotations
 
 from copy import deepcopy
 from datetime import datetime
+from queue import Empty, SimpleQueue
+from threading import Thread
 import tkinter as tk
 from tkinter import filedialog, ttk
 import webbrowser
 from collections.abc import Callable
 
-from .config import AppConfig, DEFAULT_HOTKEYS, PERFORMANCE_PRESETS, apply_low_resource_mode, apply_performance_preset, clamp_display_panel_sizes
+from .config import AppConfig, DEFAULT_HOTKEYS, PERFORMANCE_PRESETS, apply_performance_preset, clamp_display_panel_sizes
 from . import __version__
 from .authorization import seconds_until_expiry
-from .camera_devices import enumerate_camera_devices
+from .camera_devices import CameraDevice, enumerate_camera_devices
 from .hotkeys import event_to_hotkey
 from .i18n import Translator
 from .language_catalog import LANGUAGE_OPTIONS, language_from_option, language_option
@@ -85,7 +87,7 @@ class SettingsDialog(tk.Toplevel):
         parent: tk.Misc,
         config: AppConfig,
         on_apply: Callable[[AppConfig], None],
-        on_camera_diagnostic: Callable[[], None] | None = None,
+        on_camera_diagnostic: Callable[[tk.Misc], None] | None = None,
         on_show_onboarding: Callable[[], None] | None = None,
         on_check_updates: Callable[[tk.Misc], None] | None = None,
     ) -> None:
@@ -119,6 +121,10 @@ class SettingsDialog(tk.Toplevel):
         self._search_entries: list[dict[str, object]] = []
         self._search_result_rows: list[dict[str, object]] = []
         self._building_page = "general"
+        self._camera_poll_job: str | None = None
+        self._camera_scan_started = False
+        self._search_build_job: str | None = None
+        self._roster_refresh_job: str | None = None
         self._build()
         self._show_page("general")
         if "show_tooltips" in self._vars:
@@ -129,6 +135,9 @@ class SettingsDialog(tk.Toplevel):
 
     def destroy(self) -> None:
         # Tcl variable callbacks can retain a closed dialog until the app exits.
+        for job in (self._camera_poll_job, self._search_build_job, self._roster_refresh_job):
+            if job is not None:
+                self.after_cancel(job)
         variables = list(getattr(self, "_vars", {}).values())
         if hasattr(self, "search_var"):
             variables.append(self.search_var)
@@ -144,15 +153,15 @@ class SettingsDialog(tk.Toplevel):
         builders = self._page_builders.pop(key, None)
         if builders is None:
             return
+        row_start = len(self._setting_rows)
         for builder in builders:
             self._build_on_page(key, builder)
-        self._bind_scroll_descendants(self._page_inners[key], self._page_canvases[key])
-        self._update_description_visibility()
-        self._attach_dirty_traces()
+        self._finish_page_build(key, row_start)
 
-    def _ensure_all_pages_built(self) -> None:
-        for key in tuple(self._page_builders):
-            self._ensure_page_built(key)
+    def _finish_page_build(self, key: str, row_start: int) -> None:
+        self._bind_scroll_descendants(self._page_inners[key], self._page_canvases[key])
+        self._update_description_visibility(self._setting_rows[row_start:])
+        self._attach_dirty_traces()
 
     def _action_label(self, action: str) -> str:
         if action == "timer_toggle":
@@ -211,7 +220,10 @@ class SettingsDialog(tk.Toplevel):
         self.search_results_tree.heading("page", text=self._txt("Page", "Stránka"))
         self.search_results_tree.column("setting", width=520, stretch=True)
         self.search_results_tree.column("page", width=220, stretch=False)
-        self.search_results_tree.pack(fill="both", expand=True)
+        search_scrollbar = ttk.Scrollbar(self.search_results, orient="vertical", command=self.search_results_tree.yview)
+        self.search_results_tree.configure(yscrollcommand=search_scrollbar.set)
+        search_scrollbar.pack(side="right", fill="y")
+        self.search_results_tree.pack(side="left", fill="both", expand=True)
         self.search_results_tree.bind("<Double-1>", self._open_selected_search_result)
         self.search_results_tree.bind("<Return>", self._open_selected_search_result)
         self.search_results_tree.bind("<Escape>", self._clear_search)
@@ -225,16 +237,16 @@ class SettingsDialog(tk.Toplevel):
             "board_assist": (self._build_assist, self._build_board),
             "workspace_controls": (self._build_views, self._build_hotkeys, self._build_shuttle),
             "licence": (self._build_licence,),
-            "advanced": (self._build_performance, self._build_camera_advanced, self._build_advanced),
+            "advanced": (self._build_performance, self._build_camera_advanced, self._build_advanced, self._build_recovery),
         }
 
         footer = ttk.Frame(shell)
         self.footer = footer
         footer.grid(row=2, column=0, sticky="ew", pady=(8, 0))
         self.dirty_label = ttk.Label(footer, text="", style="SettingsDirty.TLabel")
-        self.dirty_label.pack(side="left", padx=(0, 8))
         self.restore_button = ttk.Button(footer, text=self.tr("settings.restore"), style="Secondary.TButton", command=self._restore_defaults)
         self.restore_button.pack(side="left")
+        self.dirty_label.pack(side="left", padx=(8, 0))
         self.cancel_button = ttk.Button(footer, text=self.tr("settings.cancel"), style="Secondary.TButton", command=self._cancel)
         self.cancel_button.pack(side="right")
         self.apply_close_button = ttk.Button(footer, text=self.tr("settings.apply_close"), style="Primary.TButton", command=lambda: self._apply(True))
@@ -268,7 +280,15 @@ class SettingsDialog(tk.Toplevel):
         return wrapper, inner, canvas
 
     def _bind_scroll_descendants(self, widget: tk.Misc, canvas: tk.Canvas) -> None:
-        self._bind_scroll_events(widget, lambda direction, c=canvas: c.yview_scroll(direction, "units"))
+        def scroll(direction: int) -> None:
+            if isinstance(widget, ttk.Treeview):
+                first, last = widget.yview()
+                if (direction < 0 and first > 0) or (direction > 0 and last < 1):
+                    widget.yview_scroll(direction, "units")
+                    return
+            canvas.yview_scroll(direction, "units")
+
+        self._bind_scroll_events(widget, scroll)
         for child in widget.winfo_children():
             self._bind_scroll_descendants(child, canvas)
 
@@ -291,6 +311,8 @@ class SettingsDialog(tk.Toplevel):
             if str(page) == selected:
                 self._current_page = key
                 self._ensure_page_built(key)
+                if key == "camera_recording":
+                    self._load_camera_choices(int(self._vars["device"].get()))
                 self._apply_settings_view_navigation()
                 break
 
@@ -298,6 +320,8 @@ class SettingsDialog(tk.Toplevel):
         self.search_results.pack_forget()
         self._current_page = key
         self._ensure_page_built(key)
+        if key == "camera_recording":
+            self._load_camera_choices(int(self._vars["device"].get()))
         self.notebook.tab(self._pages[key], state="normal")
         self.notebook.select(self._pages[key])
         self._apply_settings_view_navigation()
@@ -308,7 +332,11 @@ class SettingsDialog(tk.Toplevel):
         self.settings_view_var.set("advanced" if mode == "advanced" else "simple")
         self._apply_settings_view_navigation()
         if self._current_page not in self._visible_pages():
-            self._show_page("general")
+            if self.search_var.get().strip():
+                self._current_page = "general"
+                self._filter_navigation()
+            else:
+                self._show_page("general")
         self._mark_dirty()
 
     def _visible_pages(self) -> set[str]:
@@ -332,8 +360,16 @@ class SettingsDialog(tk.Toplevel):
                 self._show_page(self._current_page)
             return
 
-        self._ensure_all_pages_built()
         self.notebook.pack_forget()
+        if self._page_builders:
+            self.search_results_tree.delete(*self.search_results_tree.get_children())
+            self._search_result_rows = []
+            self.search_results_summary.configure(text=self._txt("Preparing search…", "Připravuji vyhledávání…"))
+            if not self.search_results.winfo_manager():
+                self.search_results.pack(fill="both", expand=True)
+            if self._search_build_job is None:
+                self._search_build_job = self.after(25, self._prepare_search_page)
+            return
         for item in self.search_results_tree.get_children():
             self.search_results_tree.delete(item)
         self._search_result_rows = []
@@ -363,11 +399,32 @@ class SettingsDialog(tk.Toplevel):
         self.search_results_summary.configure(
             text=self._txt(f"{count} matching settings", f"Počet nalezených nastavení: {count}")
         )
-        self.search_results.pack(fill="both", expand=True)
+        if not self.search_results.winfo_manager():
+            self.search_results.pack(fill="both", expand=True)
         children = self.search_results_tree.get_children()
         if children:
             self.search_results_tree.selection_set(children[0])
             self.search_results_tree.focus(children[0])
+
+    def _prepare_search_page(self) -> None:
+        self._search_build_job = None
+        if not self.search_var.get().strip():
+            return
+        if self._page_builders:
+            key = next(iter(self._page_builders))
+            builder, *remaining = self._page_builders[key]
+            row_start = len(self._setting_rows)
+            self._build_on_page(key, builder)
+            if remaining:
+                self._page_builders[key] = tuple(remaining)
+                self._update_description_visibility(self._setting_rows[row_start:])
+            else:
+                del self._page_builders[key]
+                self._finish_page_build(key, row_start)
+        if self._page_builders:
+            self._search_build_job = self.after(12, self._prepare_search_page)
+        else:
+            self._filter_navigation()
 
     def _focus_search(self, _event: tk.Event | None = None) -> str:
         self.search_entry.focus_set()
@@ -499,17 +556,16 @@ class SettingsDialog(tk.Toplevel):
         else:
             value_width = width if width is not None else 14
             widget = ttk.Entry(card, textvariable=var, width=value_width)
-        if not (desc_en or desc_cs):
-            desc_en = f"Adjusts {label_en.lower()}."
-            desc_cs = f"Upravuje volbu „{label_cs}“."
-        description = ttk.Label(
-            card,
-            text=self._txt(desc_en, desc_cs),
-            style="SettingsRowDesc.TLabel",
-            wraplength=260,
-            justify="left",
-        )
-        description.grid(row=0, column=2, sticky="new", padx=(10, 0))
+        description = None
+        if desc_en or desc_cs:
+            description = ttk.Label(
+                card,
+                text=self._txt(desc_en, desc_cs),
+                style="SettingsRowDesc.TLabel",
+                wraplength=260,
+                justify="left",
+            )
+            description.grid(row=0, column=2, sticky="new", padx=(10, 0))
         widget.grid(row=0, column=1, sticky="w")
         self._setting_rows.append((card, widget, description))
         self._register_search_entry(
@@ -520,9 +576,9 @@ class SettingsDialog(tk.Toplevel):
         )
         return widget
 
-    def _update_description_visibility(self) -> None:
+    def _update_description_visibility(self, rows=None) -> None:
         visible = bool(self._vars.get("show_tooltips") and self._vars["show_tooltips"].get())
-        for _card, _widget, description in self._setting_rows:
+        for _card, _widget, description in self._setting_rows if rows is None else rows:
             if description is not None:
                 description.grid() if visible else description.grid_remove()
 
@@ -545,7 +601,7 @@ class SettingsDialog(tk.Toplevel):
                 "Aktivaci e-mailem spravuje zákaznický portál LongJumpReplay. Aplikace mezi pravidelnými kontrolami funguje offline.",
             ),
             style="Muted.TLabel",
-            wraplength=700,
+            wraplength=600,
             justify="left",
         ).pack(anchor="w", pady=(6, 18))
 
@@ -585,7 +641,7 @@ class SettingsDialog(tk.Toplevel):
         card.pack(fill="x", pady=(0, 18))
         for index, (label, value) in enumerate(values):
             ttk.Label(card, text=label, style="Muted.TLabel").grid(row=index, column=0, sticky="w", padx=(0, 28), pady=4)
-            ttk.Label(card, text=value, style="ContextValue.TLabel").grid(row=index, column=1, sticky="w", pady=4)
+            ttk.Label(card, text=value, style="ContextValue.TLabel", wraplength=310).grid(row=index, column=1, sticky="w", pady=4)
         card.columnconfigure(1, weight=1)
 
         actions = ttk.Frame(f)
@@ -643,7 +699,7 @@ class SettingsDialog(tk.Toplevel):
                 "Portál zobrazí stav předplatného, faktury, aktivované počítače, limity zařízení, správu plateb a podporu.",
             ),
             style="Muted.TLabel",
-            wraplength=700,
+            wraplength=600,
             justify="left",
         ).pack(anchor="w", pady=(14, 0))
 
@@ -694,10 +750,34 @@ class SettingsDialog(tk.Toplevel):
             desc_en="Shows or hides explanations next to the settings.",
             desc_cs="Zobrazí nebo skryje vysvětlení vedle jednotlivých voleb.",
         ); r += 1
-        self._row(f, r, "Start fullscreen", "Spustit přes celou obrazovku", self._vars["fullscreen"], "check", impact="low"); r += 1
-        self._row(f, r, "Remember window and panel sizes", "Pamatovat velikost okna a panelů", self._vars["remember_geometry"], "check")
+        self._row(f, r, "Fullscreen", "Celá obrazovka", self._vars["fullscreen"], "check",
+                  desc_en="Apply changes the current window and saves the startup preference.",
+                  desc_cs="Použít změní aktuální okno a uloží volbu pro příští spuštění.", impact="low"); r += 1
+        self._row(f, r, "Remember window and panel sizes", "Pamatovat velikost okna a panelů", self._vars["remember_geometry"], "check",
+                  desc_en="Save the window and panel sizes when closing the app.",
+                  desc_cs="Při zavření aplikace uloží velikost okna a panelů.")
 
-        glossary = self._section(f, r + 1, "Plain-language glossary", "Slovníček jednoduchými slovy")
+        glossary = ttk.Frame(f, style="Panel.TFrame")
+        glossary_button = ttk.Button(f, text=self._txt("Show glossary", "Zobrazit slovníček"))
+
+        def toggle_glossary() -> None:
+            if glossary.winfo_manager():
+                glossary.grid_remove()
+                glossary_button.configure(text=self._txt("Show glossary", "Zobrazit slovníček"))
+                return
+            if not glossary.winfo_children():
+                self._build_glossary(glossary)
+                self._bind_scroll_descendants(glossary, self._page_canvases["general"])
+            glossary.grid(row=r + 2, column=0, columnspan=4, sticky="ew", pady=(6, 0))
+            glossary_button.configure(text=self._txt("Hide glossary", "Skrýt slovníček"))
+
+        glossary_button.configure(command=toggle_glossary)
+        glossary_button.grid(row=r + 1, column=0, sticky="w", pady=(8, 0))
+        if self.on_show_onboarding:
+            ttk.Button(f, text=self._txt("Show tutorial again", "Znovu zobrazit průvodce"), command=self.on_show_onboarding).grid(
+                row=r + 3, column=0, sticky="w", pady=(6, 0))
+
+    def _build_glossary(self, glossary: ttk.Frame) -> None:
         glossary.columnconfigure(0, weight=1)
         glossary.columnconfigure(1, weight=1)
         glossary_terms = (
@@ -734,8 +814,8 @@ class SettingsDialog(tk.Toplevel):
             (
                 "JPEG quality",
                 "Kvalita JPEG",
-                "How strongly the live preview is compressed. Higher values look clearer and use more space.",
-                "Míra komprese živého náhledu. Vyšší hodnota znamená lepší obraz a větší nároky na místo.",
+                "How strongly the recorded frames are compressed. Higher quality uses more space.",
+                "Míra komprese uložených snímků. Vyšší kvalita spotřebuje více místa.",
             ),
         )
         for index, (term_en, term_cs, definition_en, definition_cs) in enumerate(glossary_terms):
@@ -762,15 +842,14 @@ class SettingsDialog(tk.Toplevel):
                 justify="left",
             )
             definition.grid(row=1, column=0, sticky="ew", pady=(3, 0))
-        if self.on_show_onboarding:
-            ttk.Button(f, text=self._txt("Show the tutorial again", "Znovu zobrazit výukový program"), command=self.on_show_onboarding).grid(row=r + 2, column=0, sticky="w", pady=(10, 0))
 
     def _build_appearance(self, f: ttk.Frame) -> None:
         r = self._title(f, "Language & appearance", "Jazyk a vzhled", "The language is applied to the main interface after Apply.", "Jazyk se na hlavní rozhraní použije po stisku Použít.")
         self._vars["language"] = tk.StringVar(value=language_option(self.working.general.language))
         self._vars["theme"] = tk.StringVar(value=self.working.display.theme)
         self._row(f, r, "Language", "Jazyk", self._vars["language"], "combo", LANGUAGE_OPTIONS, desc_en="Choose a language by its native name. Specialist text falls back to English when needed.", desc_cs="Vyberte jazyk podle jeho vlastního názvu. Specializovaný text se v případě potřeby zobrazí anglicky."); r += 1
-        self._row(f, r, "Theme", "Motiv", self._vars["theme"], "combo", ("system", "dark", "light"), impact="low")
+        self._row(f, r, "Theme", "Motiv", self._vars["theme"], "combo", ("system", "dark", "light"),
+                  desc_en="System follows the Windows colour mode.", desc_cs="Systémový motiv se řídí nastavením barev ve Windows.", impact="low")
 
     def _build_performance(self, f: ttk.Frame) -> None:
         r = self._title(f, "Performance", "Výkon", "Presets reduce display work first. Recorded evidence quality is never silently reduced.", "Profily nejdříve snižují zátěž zobrazování. Kvalita důkazního exportu se nikdy nesníží potichu.")
@@ -787,8 +866,6 @@ class SettingsDialog(tk.Toplevel):
             "adaptive": tk.BooleanVar(value=p.adaptive_enabled),
             "menu_throttle": tk.BooleanVar(value=p.menu_throttle_enabled),
             "jpeg_quality": tk.IntVar(value=self.working.buffer.jpeg_quality),
-            # Retained as non-visible compatibility state for the explicit
-            # low-resource preset; the customer does not edit these directly.
             "queue_size": tk.IntVar(value=self.working.buffer.encoder_queue_size),
             "store_nth": tk.IntVar(value=self.working.buffer.store_every_nth_frame),
         })
@@ -806,25 +883,17 @@ class SettingsDialog(tk.Toplevel):
             "evidence": self._txt("Evidence review", "Kontrola důkazů"),
             "custom": self._txt("Custom", "Vlastní"),
         }
-        for column, value in enumerate(preset_names):
-            preset_box.columnconfigure(column, weight=1)
+        profile_buttons = ttk.Frame(preset_box, style="Panel.TFrame")
+        profile_buttons.grid(row=1, column=0, columnspan=5, sticky="ew")
+        for index, (value, label) in enumerate(preset_names.items()):
+            row, column = divmod(index, 3)
+            profile_buttons.columnconfigure(column, weight=1, uniform="profiles")
             ttk.Button(
-                preset_box, text=preset_names[value], style="Neutral.TButton",
+                profile_buttons, text=label, style="Neutral.TButton",
                 command=lambda value=value: self._choose_performance_preset(value),
-            ).grid(row=1, column=column, sticky="ew", padx=(0 if column == 0 else 5, 0))
-        self.preset_description = ttk.Label(preset_box, style="Muted.TLabel", wraplength=600, justify="left")
+            ).grid(row=row, column=column, sticky="ew", padx=3, pady=3)
+        self.preset_description = ttk.Label(preset_box, style="Muted.TLabel", wraplength=560, justify="left")
         self.preset_description.grid(row=2, column=0, columnspan=5, sticky="ew", pady=(9, 0))
-        performance_warning = ttk.Label(
-            preset_box,
-            text=self._txt(
-                "Older PC mode explicitly retains every second camera frame and needs an app restart.",
-                "Režim pro slabší PC výslovně ukládá každý druhý snímek kamery a vyžaduje restart aplikace.",
-            ),
-            style="Warning.TLabel",
-            wraplength=560,
-            justify="left",
-        )
-        performance_warning.grid(row=3, column=0, columnspan=5, sticky="ew", pady=(8, 0))
         self._vars["performance_preset"].trace_add("write", lambda *_: self._update_preset_description())
         self._update_preset_description()
         self._row(f, r, "Live/replay preview refresh", "Obnovování náhledu videa", self._vars["preview_hz"], desc_en="Changes interface smoothness, not camera recording FPS.", desc_cs="Mění plynulost rozhraní, ne snímkovou frekvenci záznamu kamery.", impact="high"); r += 1
@@ -836,7 +905,7 @@ class SettingsDialog(tk.Toplevel):
         self._row(f, r, "Reduce work when minimized", "Omezit zátěž při minimalizaci", self._vars["reduce_minimized"], "check", impact="high"); r += 1
         self._row(f, r, "Adaptive performance", "Adaptivní výkon", self._vars["adaptive"], "check", desc_en="Temporarily lowers preview refresh if the GUI or encoder queue falls behind.", desc_cs="Dočasně sníží obnovování náhledu, pokud se rozhraní nebo enkodér zpožďuje.", impact="medium"); r += 1
         self._row(f, r, "Throttle rendering while menus are open", "Omezit vykreslování při otevřeném menu", self._vars["menu_throttle"], "check", desc_en="Improves responsiveness of File/View/Help menus.", desc_cs="Zlepšuje odezvu nabídek Soubor/Zobrazení/Nápověda.", impact="medium"); r += 1
-        self._row(f, r, "Live buffer JPEG quality", "Kvalita JPEG v živém bufferu", self._vars["jpeg_quality"], desc_en="This is only the compressed rolling preview copy. Higher values use more CPU and RAM; evidence PNG remains lossless.", desc_cs="Jde pouze o komprimovanou kopii průběžného náhledu. Vyšší hodnoty využijí více CPU a RAM; důkazní PNG zůstává bezeztrátové.", impact="very_high")
+        self._row(f, r, "Live buffer JPEG quality", "Kvalita JPEG v živém bufferu", self._vars["jpeg_quality"], desc_en="JPEG compression used for frames in recordings and evidence. Higher quality uses more CPU and RAM.", desc_cs="Komprese JPEG pro snímky v záznamech a důkazech. Vyšší kvalita spotřebuje více CPU a RAM.", impact="very_high")
 
     def _choose_performance_preset(self, preset: str) -> None:
         self._vars["performance_preset"].set(preset)
@@ -845,7 +914,7 @@ class SettingsDialog(tk.Toplevel):
     def _update_preset_description(self) -> None:
         if not hasattr(self, "preset_description"):
             return
-        preset = self._vars.get("performance_preset", tk.StringVar(value="balanced")).get()
+        preset = self._vars["performance_preset"].get()
         descriptions = {
             "quiet": self._txt("Smooth live preview with low CPU use. Capture and evidence quality are unchanged.", "Plynulý živý náhled s nízkým využitím CPU. Kvalita snímání a důkazů se nemění."),
             "balanced": self._txt("Recommended for judging: responsive controls and moderate presentation workload.", "Doporučeno pro rozhodování: rychlé ovládání a mírná zátěž zobrazení."),
@@ -871,32 +940,9 @@ class SettingsDialog(tk.Toplevel):
         self._vars["reduce_minimized"].set(p.reduce_when_minimized)
         self._vars["adaptive"].set(p.adaptive_enabled)
         self._vars["menu_throttle"].set(p.menu_throttle_enabled)
-        self._vars["jpeg_quality"].set(temp.buffer.jpeg_quality)
-        self._ensure_page_built("board_assist")
-        self._vars["assist_width"].set(temp.takeoff_assist.downscale_width)
-
-    def _load_low_resource_mode(self) -> None:
-        self._ensure_page_built("advanced")
-        self._ensure_page_built("camera_recording")
-        self._ensure_page_built("board_assist")
-        temp = deepcopy(self.working)
-        apply_low_resource_mode(temp)
-        p, b = temp.performance, temp.buffer
-        self._vars["performance_preset"].set(p.preset)
-        self._vars["preview_hz"].set(p.preview_refresh_hz)
-        self._vars["timeline_hz"].set(p.timeline_refresh_hz)
-        self._vars["status_hz"].set(p.status_refresh_hz)
-        self._vars["attempts_hz"].set(p.attempts_refresh_hz)
-        self._vars["preview_scale"].set(p.preview_scale)
-        self._vars["pause_hidden"].set(p.pause_hidden_panels)
-        self._vars["reduce_minimized"].set(p.reduce_when_minimized)
-        self._vars["adaptive"].set(p.adaptive_enabled)
-        self._vars["jpeg_quality"].set(b.jpeg_quality)
-        self._vars["buffer_seconds"].set(b.duration_seconds)
-        self._vars["buffer_memory"].set(b.max_memory_mb)
-        self._vars["queue_size"].set(b.encoder_queue_size)
-        self._vars["store_nth"].set(b.store_every_nth_frame)
-        self._vars["assist_width"].set(temp.takeoff_assist.downscale_width)
+        self.working.takeoff_assist.downscale_width = temp.takeoff_assist.downscale_width
+        if "assist_width" in self._vars:
+            self._vars["assist_width"].set(temp.takeoff_assist.downscale_width)
 
     def _build_camera(self, f: ttk.Frame) -> None:
         r = self._title(f, "Camera", "Kamera", "Camera changes require an application restart.", "Změny kamery vyžadují restart aplikace.")
@@ -906,9 +952,8 @@ class SettingsDialog(tk.Toplevel):
             "file_path": tk.StringVar(value=c.file_path),
             "width": tk.IntVar(value=c.width), "height": tk.IntVar(value=c.height), "fps": tk.DoubleVar(value=c.fps),
         }
-        camera_devices = enumerate_camera_devices(c.device_index)
-        self._camera_choice_to_index = {device.label: device.index for device in camera_devices}
-        selected_device = next((device.label for device in camera_devices if device.index == c.device_index), "")
+        selected_device = CameraDevice(c.device_index, self._txt("Configured camera", "Nastavená kamera")).label
+        self._camera_choice_to_index = {selected_device: c.device_index}
         vals["camera_device_choice"] = tk.StringVar(value=selected_device)
         vals["camera_device_choice"].trace_add(
             "write",
@@ -923,8 +968,8 @@ class SettingsDialog(tk.Toplevel):
         ); r += 1
         self.camera_device_combo = self._row(
             f, r, "Camera", "Kamera", vals["camera_device_choice"], "combo", tuple(self._camera_choice_to_index),
-            desc_en="Available Windows camera names. The leading number is the OpenCV camera index; restart after changing it.",
-            desc_cs="Dostupné názvy kamer ve Windows. Úvodní číslo je index kamery OpenCV; po změně aplikaci restartujte.",
+            desc_en="The number selects a camera in the chosen backend. The order can differ between backends.",
+            desc_cs="Číslo vybírá kameru ve zvoleném backendu. Pořadí kamer se může mezi backendy lišit.",
             impact="low",
         ); r += 1
         self.camera_file_entry = self._row(
@@ -940,12 +985,54 @@ class SettingsDialog(tk.Toplevel):
             style="TButton",
         )
         self.camera_file_browse_button.grid(row=1, column=1, sticky="w", pady=(2, 0))
+        r += 1
+        self.camera_width_entry = self._row(f, r, "Width", "Šířka", vals["width"], impact="very_high"); r += 1
+        self.camera_height_entry = self._row(f, r, "Height", "Výška", vals["height"], impact="very_high"); r += 1
+        self.camera_fps_entry = self._row(f, r, "Requested camera FPS", "Požadované FPS kamery", vals["fps"],
+                                         desc_en="Video files use their own frame rate and dimensions.",
+                                         desc_cs="Video soubory používají vlastní snímkovou frekvenci a rozměry.", impact="very_high")
         vals["source"].trace_add("write", self._sync_camera_source_fields)
         self._sync_camera_source_fields()
-        r += 1
-        self._row(f, r, "Width", "Šířka", vals["width"], impact="very_high"); r += 1
-        self._row(f, r, "Height", "Výška", vals["height"], impact="very_high"); r += 1
-        self._row(f, r, "Requested camera FPS", "Požadované FPS kamery", vals["fps"], desc_en="The camera may provide a lower actual rate; the current status is shown after startup.", desc_cs="Kamera může poskytovat nižší skutečnou hodnotu; aktuální stav se zobrazí po spuštění.", impact="very_high")
+
+    def _load_camera_choices(self, index: int) -> None:
+        if self._camera_scan_started:
+            return
+        self._camera_scan_started = True
+        results: SimpleQueue[list[CameraDevice]] = SimpleQueue()
+
+        def scan() -> None:
+            try:
+                results.put(enumerate_camera_devices(index))
+            except Exception:
+                results.put([])
+
+        def poll() -> None:
+            self._camera_poll_job = None
+            try:
+                devices = results.get_nowait()
+            except Empty:
+                self._camera_poll_job = self.after(40, poll)
+                return
+            if not devices:
+                return
+            selected = int(self._vars["device"].get())
+            choices = {device.label: device.index for device in devices}
+            label = next((name for name, value in choices.items() if value == selected), None)
+            if label is None:
+                label = str(self._vars["camera_device_choice"].get())
+                choices[label] = selected
+            self._camera_choice_to_index = choices
+            self.camera_device_combo.configure(values=tuple(choices))
+            if self._vars["camera_device_choice"].get() != label:
+                initialising = self._initialising
+                self._initialising = True
+                try:
+                    self._vars["camera_device_choice"].set(label)
+                finally:
+                    self._initialising = initialising
+
+        Thread(target=scan, name="settings-camera-list", daemon=True).start()
+        self._camera_poll_job = self.after(0, poll)
 
     def _build_camera_advanced(self, f: ttk.Frame) -> None:
         camera = self.working.camera
@@ -959,9 +1046,24 @@ class SettingsDialog(tk.Toplevel):
             "Low-level capture controls for troubleshooting a specific camera.",
             "Nízkoúrovňové volby snímání pro řešení problémů s konkrétní kamerou.",
         )
-        self._row(f, r, "Windows backend", "Windows backend", self._vars["backend"], "combo", ("MF_NATIVE", "DSHOW", "MSMF", "ANY"), impact="medium", keywords="DirectShow Media Foundation native high speed"); r += 1
-        self._row(f, r, "Camera FOURCC", "Formát FOURCC", self._vars["fourcc"], desc_en="MJPG often enables high FPS over USB.", desc_cs="MJPG často umožní vyšší FPS přes USB.", impact="high", keywords="codec MJPG"); r += 1
-        self._row(f, r, "Reconnect delay (seconds)", "Prodleva opětovného připojení", self._vars["reconnect"], impact="low")
+        self.camera_backend_combo = self._row(
+            f, r, "Windows backend", "Windows backend", self._vars["backend"], "combo",
+            ("MF_NATIVE", "DSHOW", "MSMF", "ANY"), impact="medium", keywords="DirectShow Media Foundation native high speed",
+        ); r += 1
+        self.camera_fourcc_entry = self._row(
+            f, r, "OpenCV camera FOURCC", "Formát FOURCC v OpenCV", self._vars["fourcc"],
+            desc_en="The camera can choose a different format. Native Media Foundation negotiates its own format.",
+            desc_cs="Kamera může zvolit jiný formát. Nativní Media Foundation vybírá formát samostatně.",
+            impact="high", keywords="codec MJPG",
+        ); r += 1
+        self.camera_reconnect_entry = self._row(
+            f, r, "Reconnect delay (seconds)", "Prodleva opětovného připojení", self._vars["reconnect"], impact="low",
+        )
+        if self.on_camera_diagnostic is not None:
+            ttk.Button(f, text=self._txt("Camera diagnostics…", "Diagnostika kamery…"),
+                       command=lambda: self.on_camera_diagnostic(self)).grid(
+                           row=r + 1, column=0, sticky="w", pady=(6, 0))
+        self._sync_camera_source_fields()
 
     def _browse_camera_file(self) -> None:
         selected = filedialog.askopenfilename(
@@ -977,10 +1079,22 @@ class SettingsDialog(tk.Toplevel):
             self._vars["source"].set("file")
 
     def _sync_camera_source_fields(self, *_args: object) -> None:
-        using_file = str(self._vars["source"].get()) == "file"
-        self.camera_device_combo.configure(state="disabled" if using_file else "readonly")
-        self.camera_file_entry.configure(state="normal" if using_file else "disabled")
-        self.camera_file_browse_button.configure(state="normal" if using_file else "disabled")
+        source = self._vars.get("source")
+        mode = source.get() if source is not None else self.working.camera.source_type
+        state = "normal" if mode == "camera" else "disabled"
+        for name in ("camera_width_entry", "camera_height_entry", "camera_fps_entry",
+                     "camera_fourcc_entry", "camera_reconnect_entry"):
+            widget = getattr(self, name, None)
+            if widget is not None:
+                widget.configure(state=state)
+        for name in ("camera_backend_combo", "camera_device_combo"):
+            widget = getattr(self, name, None)
+            if widget is not None:
+                widget.configure(state="readonly" if mode == "camera" else "disabled")
+        if hasattr(self, "camera_file_entry"):
+            state = "normal" if mode == "file" else "disabled"
+            self.camera_file_entry.configure(state=state)
+            self.camera_file_browse_button.configure(state=state)
 
     def _build_board(self, f: ttk.Frame) -> None:
         r = self._title(f, "Board calibration", "Kalibrace prkna", "The guided board editor opens after the camera is detected and can also be reopened from View. Numeric point fields are intentionally not duplicated here.", "Průvodce kalibrací se otevře po rozpoznání kamery a lze jej znovu otevřít z nabídky Zobrazení. Číselná pole bodů zde záměrně neopakujeme.")
@@ -1047,7 +1161,10 @@ class SettingsDialog(tk.Toplevel):
         tree = ttk.Treeview(roster, columns=("group", "number", "tries"), show="headings", height=9, selectmode="browse")
         for col, label, width in (("group", self._txt("Group", "Skupina"), 110), ("number", self._txt("Athlete", "Závodník"), 90), ("tries", self._txt("Attempts", "Pokusy"), 90)):
             tree.heading(col, text=label); tree.column(col, width=width, anchor="center")
+        scrollbar = ttk.Scrollbar(roster, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=scrollbar.set)
         tree.grid(row=0, column=0, columnspan=3, sticky="nsew")
+        scrollbar.grid(row=0, column=3, sticky="ns")
         roster.rowconfigure(0, weight=1); roster.columnconfigure(0, weight=1)
         self.roster_tree = tree
         self.override_var = tk.IntVar(value=c.default_attempts_per_competitor)
@@ -1055,20 +1172,40 @@ class SettingsDialog(tk.Toplevel):
         ttk.Button(roster, text=self._txt("Set override", "Nastavit výjimku"), command=self._apply_roster_override).grid(row=1, column=1, sticky="w", padx=5, pady=(7, 0))
         ttk.Button(roster, text=self._txt("Use default", "Použít výchozí"), command=self._clear_roster_override).grid(row=1, column=2, sticky="w", pady=(7, 0))
         tree.bind("<<TreeviewSelect>>", self._roster_selected)
+        for key in ("boys_enabled", "girls_enabled", "boys_count", "girls_count", "default_tries"):
+            vals[key].trace_add("write", self._schedule_roster_refresh)
         self._refresh_roster_editor()
 
+    def _schedule_roster_refresh(self, *_args: object) -> None:
+        if self._roster_refresh_job is None:
+            self._roster_refresh_job = self.after_idle(self._refresh_roster_editor)
+
     def _refresh_roster_editor(self) -> None:
-        if not self.roster_tree:
+        self._roster_refresh_job = None
+        tree = self.roster_tree
+        if tree is None:
             return
-        self.roster_tree.delete(*self.roster_tree.get_children())
-        c = self.working.competition
-        boys = int(self._vars.get("boys_count", tk.IntVar(value=c.boys_competitors)).get())
-        girls = int(self._vars.get("girls_count", tk.IntVar(value=c.girls_competitors)).get())
-        default = int(self._vars.get("default_tries", tk.IntVar(value=c.default_attempts_per_competitor)).get())
-        for group, count in (("Boys", boys), ("Girls", girls)):
-            for number in range(1, max(0, count) + 1):
-                value = c.attempts_overrides.get(f"{group}:{number}", default)
-                self.roster_tree.insert("", "end", iid=f"{group}:{number}", values=(group, number, value))
+        try:
+            boys = self._vars["boys_count"].get() if self._vars["boys_enabled"].get() else 0
+            girls = self._vars["girls_count"].get() if self._vars["girls_enabled"].get() else 0
+            default = self._vars["default_tries"].get()
+        except tk.TclError:
+            # Numeric fields can be empty while they are being edited.
+            return
+        if not (0 <= boys <= 200 and 0 <= girls <= 200 and 1 <= default <= 20):
+            return
+        selected = tree.selection()
+        scroll = tree.yview()[0]
+        tree.delete(*tree.get_children())
+        overrides = self.working.competition.attempts_overrides
+        for group, label, count in (("Boys", self._txt("Boys", "Chlapci"), boys),
+                                    ("Girls", self._txt("Girls", "Dívky"), girls)):
+            for number in range(1, count + 1):
+                key = f"{group}:{number}"
+                tree.insert("", "end", iid=key, values=(label, number, overrides.get(key, default)))
+        if selected and tree.exists(selected[0]):
+            tree.selection_set(selected[0])
+        tree.yview_moveto(scroll)
 
     def _roster_selected(self, _event=None) -> None:
         if self.roster_tree and self.roster_tree.selection():
@@ -1094,7 +1231,7 @@ class SettingsDialog(tk.Toplevel):
         r = self._title(f, "Attempts & decisions", "Pokusy a rozhodnutí", "A saved verdict returns the camera to Live. Unjudged attempts can stay open for later review.", "Po uložení verdiktu se kamera vrátí na Živě. Nerozhodnuté pokusy lze zkontrolovat později.")
         c = self.working.competition
         vals = {
-            "decision_controls": tk.BooleanVar(value=c.decision_controls_enabled),
+            "decision_controls": tk.BooleanVar(value=c.decision_controls_enabled and self.working.display.show_decision_controls),
             "require_decision": tk.BooleanVar(value=c.require_decision_before_continue),
             "advance_complete": tk.BooleanVar(value=c.auto_advance_on_attempt_complete or c.auto_advance_after_decision),
             "auto_evidence": tk.BooleanVar(value=c.auto_save_evidence),
@@ -1103,7 +1240,9 @@ class SettingsDialog(tk.Toplevel):
             "special_results": tk.BooleanVar(value=c.enable_special_results),
         }
         self._vars.update(vals)
-        self._row(f, r, "Show decision buttons", "Zobrazit rozhodovací tlačítka", vals["decision_controls"], "check", impact="low"); r += 1
+        self._row(f, r, "Enable manual verdict controls", "Zapnout ruční verdikty", vals["decision_controls"], "check",
+                  desc_en="Enables the verdict buttons and keyboard actions for judging.",
+                  desc_cs="Zapne rozhodovací tlačítka a klávesové zkratky pro verdikty.", impact="low"); r += 1
         self._row(f, r, "Require a decision before continuing", "Vyžadovat rozhodnutí před pokračováním", vals["require_decision"], "check", desc_en="Off by default. When off, Not decided attempts do not block the next athlete.", desc_cs="Ve výchozím stavu vypnuto. Nerozhodnutý pokus neblokuje dalšího závodníka."); r += 1
         self._row(f, r, "Advance athlete when attempt is completed", "Posunout závodníka po dokončení pokusu", vals["advance_complete"], "check"); r += 1
         self._row(f, r, "Save evidence automatically after a decision", "Automaticky uložit důkaz po rozhodnutí", vals["auto_evidence"], "check", impact="medium"); r += 1
@@ -1145,13 +1284,12 @@ class SettingsDialog(tk.Toplevel):
 
     def _build_replay(self, f: ttk.Frame) -> None:
         r = self._title(f, "Replay & storage", "Replay a úložiště", "Temporary MP4 sessions preserve frozen attempts independently of the rolling live buffer.", "Dočasná MP4 uchovávají zmrazené pokusy nezávisle na průběžném živém bufferu.")
-        b, a, e = self.working.buffer, self.working.attempts, self.working.export
+        b, a = self.working.buffer, self.working.attempts
         vals = {
             "buffer_seconds": tk.DoubleVar(value=b.duration_seconds), "buffer_memory": tk.IntVar(value=b.max_memory_mb),
             "pre": tk.DoubleVar(value=a.pre_seconds), "post": tk.DoubleVar(value=a.post_seconds),
             "retention": tk.DoubleVar(value=a.retention_minutes), "max_attempts": tk.IntVar(value=a.max_attempts),
-            "cache_gb": tk.DoubleVar(value=a.max_cache_gb), "evidence_overlay": tk.BooleanVar(value=e.evidence_include_overlay),
-            "evidence_raw": tk.BooleanVar(value=e.evidence_save_raw),
+            "cache_gb": tk.DoubleVar(value=a.max_cache_gb),
         }
         self._vars.update(vals)
         self._row(f, r, "Live buffer duration (seconds)", "Délka živého bufferu (s)", vals["buffer_seconds"], impact="very_high"); r += 1
@@ -1168,6 +1306,9 @@ class SettingsDialog(tk.Toplevel):
             "Choose which review images are preserved with an attempt.",
             "Vyberte, které kontrolní snímky se uloží spolu s pokusem.",
         )
+        evidence = self.working.export
+        self._vars["evidence_overlay"] = tk.BooleanVar(value=evidence.evidence_include_overlay)
+        self._vars["evidence_raw"] = tk.BooleanVar(value=evidence.evidence_save_raw)
         self._row(f, r, "Save annotated evidence", "Ukládat anotovaný důkaz", self._vars["evidence_overlay"], "check", impact="low", keywords="overlay export"); r += 1
         self._row(f, r, "Save untouched evidence PNG", "Ukládat původní důkazní PNG", self._vars["evidence_raw"], "check", impact="low", keywords="raw original export")
 
@@ -1187,7 +1328,6 @@ class SettingsDialog(tk.Toplevel):
         self._row(f, r, "Show timeline", "Zobrazit časovou osu", vals["show_timeline"], "check", impact="medium"); r += 1
         self._row(f, r, "Show status bar", "Zobrazit stavový řádek", vals["show_status"], "check", impact="low"); r += 1
         self._row(f, r, "Show live preview", "Zobrazit živý náhled", vals["show_live"], "check", impact="high"); r += 1
-        self._row(f, r, "Show decision controls", "Zobrazit rozhodovací ovládání", vals["show_decisions"], "check", impact="low"); r += 1
         self._row(f, r, "Show capture warnings", "Zobrazit varování záznamu", vals["show_warnings"], "check", impact="low"); r += 1
         self._row(f, r, "Show Take-off Assist badge", "Zobrazit stav asistenta odrazu", vals["show_assist_badge"], "check", impact="low"); r += 1
         self._row(f, r, "Enable frame comparison view", "Zapnout porovnání snímků", vals["comparison_enabled"], "check", impact="high"); r += 1
@@ -1232,14 +1372,20 @@ class SettingsDialog(tk.Toplevel):
         ttk.Button(bar, text=self._txt("Defaults", "Výchozí"), style="Neutral.TButton", command=self._reset_hotkeys).pack(side="left")
         ttk.Label(bar, text=self._txt("Double-click a row to change its shortcut. Right-click restores one row.", "Dvojklikem na řádek zkratku změníš. Pravé tlačítko obnoví jednu zkratku."), style="SettingsRowDesc.TLabel").pack(side="left", padx=(12, 0))
         r += 1
-        tree = ttk.Treeview(f, columns=("action", "key"), show="headings", height=14, selectmode="browse")
+        key_list = ttk.Frame(f, style="Panel.TFrame")
+        key_list.grid(row=r, column=0, columnspan=3, sticky="ew")
+        tree = ttk.Treeview(key_list, columns=("action", "key"), show="headings", height=12, selectmode="browse")
         tree.heading("action", text=self._txt("Action", "Akce")); tree.column("action", width=360)
         tree.heading("key", text=self._txt("Key", "Klávesa")); tree.column("key", width=160, anchor="center")
-        tree.grid(row=r, column=0, columnspan=3, sticky="nsew"); f.rowconfigure(r, weight=1); r += 1
+        scrollbar = ttk.Scrollbar(key_list, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side="right", fill="y")
+        tree.pack(side="left", fill="both", expand=True)
         for action in ACTION_LABELS:
             tree.insert("", "end", iid=action, values=(self._action_label(action), self.working.hotkeys.bindings.get(action, "")))
         self.hotkey_tree = tree
         tree.bind("<Double-1>", lambda _event: self._change_hotkey())
+        tree.bind("<Return>", lambda _event: (self._change_hotkey(), "break")[1])
         tree.bind("<Button-3>", self._hotkey_context_menu)
 
     def _hotkey_context_menu(self, event: tk.Event) -> str:
@@ -1251,6 +1397,7 @@ class SettingsDialog(tk.Toplevel):
         self.hotkey_tree.selection_set(row)
         menu = tk.Menu(self, tearoff=False)
         menu.add_command(label=self._txt("Restore default", "Obnovit výchozí"), command=self._restore_selected_hotkey)
+        menu.add_command(label=self._txt("Clear shortcut", "Odebrat zkratku"), command=self._clear_hotkey)
         style_popup_menu(menu, self)
         menu.tk_popup(event.x_root, event.y_root)
         return "break"
@@ -1278,20 +1425,16 @@ class SettingsDialog(tk.Toplevel):
         c = self.working.competition
         vals = {
             "recovery_prompt": tk.BooleanVar(value=c.recovery_prompt_enabled), "event_export": tk.BooleanVar(value=c.event_export_enabled),
-            "camera_diag": tk.BooleanVar(value=c.camera_diagnostic_enabled), "clear_new": tk.BooleanVar(value=c.clear_temp_on_new_competition),
         }
         self._vars.update(vals)
         self._row(f, r, "Offer recovery after a crash", "Nabídnout obnovu po pádu", vals["recovery_prompt"], "check", impact="low"); r += 1
         self._row(f, r, "Enable competition package export", "Zapnout export balíčku soutěže", vals["event_export"], "check", impact="medium"); r += 1
-        self._row(f, r, "Enable Camera Diagnostic Wizard", "Zapnout průvodce diagnostikou kamery", vals["camera_diag"], "check", impact="medium"); r += 1
-        self._row(f, r, "Clear temporary recordings when starting a new competition", "Při nové soutěži vymazat dočasné záznamy", vals["clear_new"], "check", impact="low")
+
 
     def _build_advanced(self, f: ttk.Frame) -> None:
         r = self._title(f, "Advanced", "Pokročilé", "Change these only when troubleshooting a specific camera or codec.", "Měň pouze při řešení konkrétního problému s kamerou nebo kodekem.")
         self._vars["temp_codec"] = tk.StringVar(value=self.working.attempts.temp_codec)
-        self._vars["export_codec"] = tk.StringVar(value=self.working.export.codec)
         self._row(f, r, "Temporary video codec", "Kodek dočasného videa", self._vars["temp_codec"], impact="high"); r += 1
-        self._row(f, r, "Export video codec", "Kodek exportovaného videa", self._vars["export_codec"], impact="high"); r += 1
         self._row(f, r, "JPEG encoder queue size", "Velikost fronty JPEG enkodéru", self._vars["queue_size"], impact="medium"); r += 1
         self._row(f, r, "Store every Nth frame", "Ukládat každý N-tý snímek", self._vars["store_nth"], desc_en="Values above 1 reduce evidence temporal resolution. While Auto Detect is active, it keeps at least 30 fps when the source allows it.", desc_cs="Hodnoty nad 1 snižují časové rozlišení důkazu. Zapnutá automatická detekce ukládá nejméně 30 sn./s, pokud to zdroj umožňuje.", impact="very_high")
 
@@ -1301,7 +1444,15 @@ class SettingsDialog(tk.Toplevel):
         action = self.hotkey_tree.selection()[0]
         prompt = tk.Toplevel(self); configure_popup(prompt, self); prompt.title(self._txt("Press a shortcut", "Stiskni zkratku")); prompt.geometry("380x140"); prompt.transient(self); prompt.grab_set()
         ttk.Label(prompt, text=self._txt(f"Press the new shortcut for\n{self._action_label(action)}", f"Stiskni novou zkratku pro\n{self._action_label(action)}"), justify="center").pack(expand=True)
+        def close_prompt() -> None:
+            prompt.destroy()
+            self.grab_set()
+            self.hotkey_tree.focus_set()
+
         def captured(event):
+            if event.keysym == "Escape":
+                close_prompt()
+                return "break"
             value = event_to_hotkey(event)
             if not value: return "break"
             for other, binding in self.working.hotkeys.bindings.items():
@@ -1310,8 +1461,13 @@ class SettingsDialog(tk.Toplevel):
                     return "break"
             self.working.hotkeys.bindings[action] = value
             self.hotkey_tree.set(action, "key", value)
-            self._mark_dirty(); prompt.destroy(); return "break"
-        prompt.bind("<KeyPress>", captured); prompt.focus_force()
+            self._mark_dirty()
+            close_prompt()
+            return "break"
+
+        prompt.protocol("WM_DELETE_WINDOW", close_prompt)
+        prompt.bind("<KeyPress>", captured)
+        prompt.focus_force()
 
     def _clear_hotkey(self) -> None:
         if self.hotkey_tree and self.hotkey_tree.selection():
@@ -1339,63 +1495,80 @@ class SettingsDialog(tk.Toplevel):
         return result
 
     def _apply_vars(self) -> AppConfig:
-        self._ensure_all_pages_built()
-        w = self.working
+        w = deepcopy(self.working)
+
+        def value(key: str, current):
+            variable = self._vars.get(key)
+            return current if variable is None else variable.get()
+
         w.general.settings_view = self.settings_view_var.get()
         w.general.language = language_from_option(str(self._vars["language"].get()))
-        w.general.confirm_destructive_actions = bool(self._vars["confirm_destructive"].get())
-        w.general.show_tooltips = bool(self._vars["show_tooltips"].get())
+        w.general.confirm_destructive_actions = bool(value("confirm_destructive", w.general.confirm_destructive_actions))
+        w.general.show_tooltips = bool(value("show_tooltips", w.general.show_tooltips))
         d = w.display
-        d.theme = str(self._vars["theme"].get()); d.fullscreen = bool(self._vars["fullscreen"].get()); d.remember_geometry = bool(self._vars["remember_geometry"].get())
+        d.theme = str(value("theme", d.theme)); d.fullscreen = bool(value("fullscreen", d.fullscreen)); d.remember_geometry = bool(value("remember_geometry", d.remember_geometry))
         p = w.performance
-        p.preset = str(self._vars["performance_preset"].get()); p.preview_refresh_hz = int(self._vars["preview_hz"].get())
-        p.timeline_refresh_hz = int(self._vars["timeline_hz"].get()); p.status_refresh_hz = int(self._vars["status_hz"].get())
-        p.attempts_refresh_hz = int(self._vars["attempts_hz"].get()); p.preview_scale = float(self._vars["preview_scale"].get())
-        p.pause_hidden_panels = bool(self._vars["pause_hidden"].get()); p.reduce_when_minimized = bool(self._vars["reduce_minimized"].get())
-        p.adaptive_enabled = bool(self._vars["adaptive"].get()); p.menu_throttle_enabled = bool(self._vars["menu_throttle"].get())
-        d.refresh_hz = p.preview_refresh_hz
-        b = w.buffer; b.jpeg_quality = int(self._vars["jpeg_quality"].get())
+        p.preset = str(value("performance_preset", p.preset)); p.preview_refresh_hz = int(value("preview_hz", p.preview_refresh_hz))
+        p.timeline_refresh_hz = int(value("timeline_hz", p.timeline_refresh_hz)); p.status_refresh_hz = int(value("status_hz", p.status_refresh_hz))
+        p.attempts_refresh_hz = int(value("attempts_hz", p.attempts_refresh_hz)); p.preview_scale = float(value("preview_scale", p.preview_scale))
+        p.pause_hidden_panels = bool(value("pause_hidden", p.pause_hidden_panels)); p.reduce_when_minimized = bool(value("reduce_minimized", p.reduce_when_minimized))
+        p.adaptive_enabled = bool(value("adaptive", p.adaptive_enabled)); p.menu_throttle_enabled = bool(value("menu_throttle", p.menu_throttle_enabled))
+        if "preview_hz" in self._vars:
+            d.refresh_hz = p.preview_refresh_hz
+        b = w.buffer; b.jpeg_quality = int(value("jpeg_quality", b.jpeg_quality))
         cam = w.camera
-        cam.source_type = str(self._vars["source"].get()); cam.device_index = int(self._vars["device"].get())
-        cam.file_path = str(self._vars["file_path"].get()).strip()
-        cam.width = int(self._vars["width"].get()); cam.height = int(self._vars["height"].get()); cam.fps = float(self._vars["fps"].get())
-        cam.backend = str(self._vars["backend"].get()); cam.fourcc = str(self._vars["fourcc"].get()); cam.reconnect_seconds = float(self._vars["reconnect"].get())
-        d.guide_enabled = bool(self._vars["guide_enabled"].get()); d.guide_width_px = int(self._vars["guide_width"].get())
-        d.board_roi_enabled = bool(self._vars["roi_enabled"].get()); d.board_roi_visible = bool(self._vars["roi_visible"].get())
+        cam.source_type = str(value("source", cam.source_type)); cam.device_index = int(value("device", cam.device_index))
+        cam.file_path = str(value("file_path", cam.file_path)).strip()
+        cam.width = int(value("width", cam.width)); cam.height = int(value("height", cam.height)); cam.fps = float(value("fps", cam.fps))
+        cam.backend = str(value("backend", cam.backend)); cam.fourcc = str(value("fourcc", cam.fourcc)); cam.reconnect_seconds = float(value("reconnect", cam.reconnect_seconds))
+        d.guide_enabled = bool(value("guide_enabled", d.guide_enabled)); d.guide_width_px = int(value("guide_width", d.guide_width_px))
+        d.board_roi_enabled = bool(value("roi_enabled", d.board_roi_enabled)); d.board_roi_visible = bool(value("roi_visible", d.board_roi_visible))
         c = w.competition
-        c.enabled = bool(self._vars["competition_enabled"].get()); c.show_competitor_selector = bool(self._vars["show_selector"].get()); c.show_competition_board = bool(self._vars["show_board"].get())
-        c.show_state_banner = bool(self._vars["show_banner"].get()); c.next_athlete_overlay = bool(self._vars["next_overlay"].get()); c.operator_mode_enabled = False
-        c.wizard_button_visible = bool(self._vars["wizard_visible"].get()); c.keyboard_competition_controls = bool(self._vars["keyboard_comp"].get())
-        c.boys_enabled = bool(self._vars["boys_enabled"].get()); c.girls_enabled = bool(self._vars["girls_enabled"].get())
-        c.boys_competitors = int(self._vars["boys_count"].get()); c.girls_competitors = int(self._vars["girls_count"].get()); c.default_attempts_per_competitor = int(self._vars["default_tries"].get())
-        c.decision_controls_enabled = bool(self._vars["decision_controls"].get()); c.require_decision_before_continue = bool(self._vars["require_decision"].get())
-        c.auto_advance_on_attempt_complete = bool(self._vars["advance_complete"].get())
-        c.auto_advance_after_decision = False
-        c.auto_save_evidence = bool(self._vars["auto_evidence"].get())
-        c.prompt_distance_after_valid = bool(self._vars["prompt_distance"].get()); c.prompt_wind_after_valid = bool(self._vars["prompt_wind"].get())
-        c.enable_special_results = bool(self._vars["special_results"].get())
-        w.athlete_timer.duration_seconds = int(self._vars["athlete_timer_duration"].get())
-        c.final_round_enabled = bool(self._vars["final_enabled"].get()); c.finalists_count = int(self._vars["finalists_count"].get()); c.final_attempts = int(self._vars["final_attempts"].get()); c.final_order = str(self._vars["final_order"].get())
-        c.finalist_numbers_by_group["Boys"] = self._parse_numbers(str(self._vars["boys_finalists"].get()))
-        c.finalist_numbers_by_group["Girls"] = self._parse_numbers(str(self._vars["girls_finalists"].get()))
+        c.enabled = bool(value("competition_enabled", c.enabled)); c.show_competitor_selector = bool(value("show_selector", c.show_competitor_selector)); c.show_competition_board = bool(value("show_board", c.show_competition_board))
+        c.show_state_banner = bool(value("show_banner", c.show_state_banner)); c.next_athlete_overlay = bool(value("next_overlay", c.next_athlete_overlay))
+        c.wizard_button_visible = bool(value("wizard_visible", c.wizard_button_visible)); c.keyboard_competition_controls = bool(value("keyboard_comp", c.keyboard_competition_controls))
+        c.boys_enabled = bool(value("boys_enabled", c.boys_enabled)); c.girls_enabled = bool(value("girls_enabled", c.girls_enabled))
+        c.boys_competitors = int(value("boys_count", c.boys_competitors)); c.girls_competitors = int(value("girls_count", c.girls_competitors)); c.default_attempts_per_competitor = int(value("default_tries", c.default_attempts_per_competitor))
+        if "decision_controls" in self._vars:
+            c.decision_controls_enabled = d.show_decision_controls = bool(self._vars["decision_controls"].get())
+        c.require_decision_before_continue = bool(value("require_decision", c.require_decision_before_continue))
+        if "advance_complete" in self._vars:
+            c.auto_advance_on_attempt_complete = bool(self._vars["advance_complete"].get())
+            c.auto_advance_after_decision = False
+        c.auto_save_evidence = bool(value("auto_evidence", c.auto_save_evidence))
+        c.prompt_distance_after_valid = bool(value("prompt_distance", c.prompt_distance_after_valid)); c.prompt_wind_after_valid = bool(value("prompt_wind", c.prompt_wind_after_valid))
+        c.enable_special_results = bool(value("special_results", c.enable_special_results))
+        c.recovery_prompt_enabled = bool(value("recovery_prompt", c.recovery_prompt_enabled))
+        c.event_export_enabled = bool(value("event_export", c.event_export_enabled))
+        w.athlete_timer.duration_seconds = int(value("athlete_timer_duration", w.athlete_timer.duration_seconds))
+        c.final_round_enabled = bool(value("final_enabled", c.final_round_enabled)); c.finalists_count = int(value("finalists_count", c.finalists_count)); c.final_attempts = int(value("final_attempts", c.final_attempts)); c.final_order = str(value("final_order", c.final_order))
+        for group, key in (("Boys", "boys_finalists"), ("Girls", "girls_finalists")):
+            if key in self._vars:
+                c.finalist_numbers_by_group[group] = self._parse_numbers(str(self._vars[key].get()))
         a, e = w.attempts, w.export
-        b.duration_seconds = float(self._vars["buffer_seconds"].get()); b.max_memory_mb = int(self._vars["buffer_memory"].get())
-        a.pre_seconds = float(self._vars["pre"].get()); a.post_seconds = float(self._vars["post"].get()); a.retention_minutes = float(self._vars["retention"].get()); a.max_attempts = int(self._vars["max_attempts"].get()); a.max_cache_gb = float(self._vars["cache_gb"].get())
-        e.evidence_include_overlay = bool(self._vars["evidence_overlay"].get()); e.evidence_save_raw = bool(self._vars["evidence_raw"].get())
-        a.temp_codec = str(self._vars["temp_codec"].get()); e.codec = str(self._vars["export_codec"].get())
-        d.layout = str(self._vars["layout"].get()); d.show_attempts_panel = bool(self._vars["show_attempts"].get()); d.show_timeline = bool(self._vars["show_timeline"].get()); d.show_status_bar = bool(self._vars["show_status"].get())
-        d.show_live_preview = bool(self._vars["show_live"].get()); d.show_decision_controls = bool(self._vars["show_decisions"].get()); d.show_capture_warnings = bool(self._vars["show_warnings"].get()); d.show_takeoff_assist_badge = bool(self._vars["show_assist_badge"].get())
-        d.comparison_enabled = bool(self._vars["comparison_enabled"].get()); d.comparison_offset_frames = int(self._vars["comparison_offset"].get())
+        b.duration_seconds = float(value("buffer_seconds", b.duration_seconds)); b.max_memory_mb = int(value("buffer_memory", b.max_memory_mb))
+        a.pre_seconds = float(value("pre", a.pre_seconds)); a.post_seconds = float(value("post", a.post_seconds)); a.retention_minutes = float(value("retention", a.retention_minutes)); a.max_attempts = int(value("max_attempts", a.max_attempts)); a.max_cache_gb = float(value("cache_gb", a.max_cache_gb))
+        e.evidence_include_overlay = bool(value("evidence_overlay", e.evidence_include_overlay)); e.evidence_save_raw = bool(value("evidence_raw", e.evidence_save_raw))
+        a.temp_codec = str(value("temp_codec", a.temp_codec))
+        d.layout = str(value("layout", d.layout)); d.show_attempts_panel = bool(value("show_attempts", d.show_attempts_panel)); d.show_timeline = bool(value("show_timeline", d.show_timeline)); d.show_status_bar = bool(value("show_status", d.show_status_bar))
+        d.show_live_preview = bool(value("show_live", d.show_live_preview)); d.show_capture_warnings = bool(value("show_warnings", d.show_capture_warnings)); d.show_takeoff_assist_badge = bool(value("show_assist_badge", d.show_takeoff_assist_badge))
+        d.comparison_enabled = bool(value("comparison_enabled", d.comparison_enabled)); d.comparison_offset_frames = int(value("comparison_offset", d.comparison_offset_frames))
         ta = w.takeoff_assist
-        mode = self._vars["detection_mode"].get()
-        ta.enabled = mode != self._txt("Off", "Vypnuto")
-        ta.automatic_monitor_enabled = mode == self._txt("Auto Detect", "Auto Detect")
-        ta.auto_seek_after_freeze = True
-        ta.downscale_width = int(self._vars["assist_width"].get())
-        ta.automatic_foul_sound = bool(self._vars["automatic_sound"].get())
-        w.hotkeys.enabled = bool(self._vars["hotkeys_enabled"].get()); w.shuttle.enabled = bool(self._vars["shuttle_enabled"].get()); w.shuttle.direct_hid = bool(self._vars["direct_hid"].get())
-        w.shuttle.button_map = {action: button for button, var in self.shuttle_vars.items() if (action := var.get()) != "none"}
-        b.encoder_queue_size = int(self._vars["queue_size"].get()); b.store_every_nth_frame = int(self._vars["store_nth"].get())
+        if "detection_mode" in self._vars:
+            mode = self._vars["detection_mode"].get()
+            ta.enabled = mode != self._txt("Off", "Vypnuto")
+            ta.automatic_monitor_enabled = mode == self._txt("Auto Detect", "Auto Detect")
+        ta.downscale_width = int(value("assist_width", ta.downscale_width))
+        ta.automatic_foul_sound = bool(value("automatic_sound", ta.automatic_foul_sound))
+        w.hotkeys.enabled = bool(value("hotkeys_enabled", w.hotkeys.enabled)); w.shuttle.enabled = bool(value("shuttle_enabled", w.shuttle.enabled)); w.shuttle.direct_hid = bool(value("direct_hid", w.shuttle.direct_hid))
+        if self.shuttle_vars:
+            assignments = [(var.get(), button) for button, var in self.shuttle_vars.items() if var.get() != "none"]
+            mapping = dict(assignments)
+            if len(mapping) != len(assignments):
+                raise ValueError(self._txt("Assign a ShuttleXpress action to only one button.",
+                                           "Každou akci ShuttleXpress přiřaďte pouze jednomu tlačítku."))
+            w.shuttle.button_map = mapping
+        b.encoder_queue_size = int(value("queue_size", b.encoder_queue_size)); b.store_every_nth_frame = int(value("store_nth", b.store_every_nth_frame))
         w.validate()
         return w
 
@@ -1403,6 +1576,7 @@ class SettingsDialog(tk.Toplevel):
         try:
             config = self._apply_vars()
             self.on_apply(deepcopy(config))
+            self.working = config
             self._dirty = False
             self.dirty_label.configure(text="")
             if close:

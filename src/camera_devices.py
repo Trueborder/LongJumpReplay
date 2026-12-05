@@ -63,9 +63,10 @@ def windows_camera_names() -> tuple[str, ...]:
 
 
 def enumerate_camera_devices(current_index: int = 0) -> list[CameraDevice]:
-    devices = [CameraDevice(index, name) for index, name in enumerate(windows_camera_names())]
-    if not devices:
-        return [CameraDevice(current_index, f"Camera {current_index} (configured)")]
-    if current_index >= len(devices):
-        devices.append(CameraDevice(current_index, f"Camera {current_index} (configured)"))
+    # PnP lists registered devices, but does not define the index order of
+    # DirectShow, OpenCV MSMF, or the native capture helper.
+    count = len(windows_camera_names())
+    devices = [CameraDevice(index, f"Camera {index}") for index in range(count)]
+    if not devices or current_index >= count:
+        devices.append(CameraDevice(current_index, f"Camera {current_index}"))
     return devices

@@ -42,6 +42,7 @@ class CaptureStats:
     queue_depth: int
     source_description: str
     last_error: str
+    target_fps: float | None = None
 
 
 class AttemptState(str, Enum):

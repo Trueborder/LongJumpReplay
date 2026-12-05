@@ -365,6 +365,7 @@ class CaptureEngine:
         self._captured_frames = self._encoded_frames = self._queue_drops = 0
         self._read_failures = self._encode_failures = 0
         self._capture_fps = self._encode_fps = self._average_encode_ms = 0.0
+        self._target_fps = None if camera_config.source_type == "file" else camera_config.fps
         self._source_description = "Disconnected"
         self._last_error = ""
         self._capture_times: deque[float] = deque()
@@ -459,6 +460,8 @@ class CaptureEngine:
                 automatic_cadence = max(1, int(source_fps / 30))
                 with self._stats_lock:
                     self._source_description, self._last_error = source.description, ""
+                    if self.camera_config.source_type == "file":
+                        self._target_fps = source_fps
                 self._logger.info("camera_opened", extra={"event_data": {"event": "camera_opened", "source": source.description}})
                 consecutive_failures = 0
                 while not self._stop_event.is_set():
@@ -561,4 +564,5 @@ class CaptureEngine:
                 self._captured_frames, self._encoded_frames, self._capture_fps, self._encode_fps,
                 self._queue_drops, self._read_failures, self._encode_failures,
                 self._average_encode_ms, self._raw_queue.qsize(), self._source_description, self._last_error,
+                target_fps=self._target_fps,
             )

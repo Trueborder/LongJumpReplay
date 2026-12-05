@@ -370,16 +370,11 @@ class MainWindow:
 
     # ------------------------------------------------------------------ UI
     def _restore_startup_view(self) -> None:
-        """Start every session with the complete judging workspace visible."""
+        """Repair legacy panel dimensions while preserving visibility choices."""
         display = self.config.display
-        display.show_attempts_panel = True
-        display.show_timeline = True
-        display.show_status_bar = True
-        display.show_live_preview = True
         clamp_display_panel_sizes(display)
         if display.timeline_height in {200, 208, 220}:
             display.timeline_height = self.TIMELINE_USABLE_HEIGHT
-        self.config.competition.show_competition_board = not getattr(self, "_evaluation_mode", False)
 
     def _build_variables(self) -> None:
         d = self.config.display
@@ -1517,7 +1512,7 @@ class MainWindow:
         if sampled is not None and hasattr(self, "performance_view"):
             self.performance_view.refresh(
                 capture, buffer,
-                target_fps=self.config.camera.fps,
+                target_fps=capture.target_fps or 0.0,
                 queue_capacity=self.config.buffer.encoder_queue_size,
             )
         clock = time.strftime("%H:%M:%S")
@@ -1867,9 +1862,9 @@ class MainWindow:
     def _capture_quality_warning(self, stats=None) -> str:
         stats = stats or self.capture.stats()
         issues = []
-        target = max(1.0, self.config.camera.fps)
-        if stats.captured_frames > 20 and stats.capture_fps > 0 and stats.capture_fps < target * .85:
-            issues.append(f"capture {stats.capture_fps:.1f} fps, requested {target:.0f}")
+        target = stats.target_fps
+        if target and stats.captured_frames > 20 and 0 < stats.capture_fps < target * .85:
+            issues.append(f"capture {stats.capture_fps:.1f} fps, expected {target:.0f}")
         if stats.queue_drops: issues.append(f"{stats.queue_drops} dropped frame(s)")
         if stats.last_error: issues.append(stats.last_error)
         return " · ".join(issues)
@@ -1877,9 +1872,9 @@ class MainWindow:
     def _compact_capture_warning(self, stats=None) -> str:
         """Return a short warning suitable for the single-line status row."""
         stats = stats or self.capture.stats()
-        target = max(1.0, self.config.camera.fps)
+        target = stats.target_fps
         issues = []
-        if stats.captured_frames > 20 and stats.capture_fps > 0 and stats.capture_fps < target * .85:
+        if target and stats.captured_frames > 20 and 0 < stats.capture_fps < target * .85:
             issues.append(f"LOW FPS {stats.capture_fps:.0f}/{target:.0f}")
         if stats.queue_drops:
             issues.append(f"DROPS {stats.queue_drops}")
@@ -4663,7 +4658,10 @@ class MainWindow:
                 max(MIN_TIMELINE_HEIGHT, self.config.display.timeline_height),
                 max(MIN_TIMELINE_HEIGHT, total - self.VIDEO_USABLE_HEIGHT),
             )
-            sash = min(total - MIN_TIMELINE_HEIGHT, max(self.VIDEO_USABLE_HEIGHT, total - desired))
+            # The saved height is the timeline content height. Tk's sash
+            # separates the panes and does not belong to the content.
+            sash_offset = max(0, min(16, self.timeline_wrap.winfo_y() - self.media_pane.sashpos(0)))
+            sash = max(self.VIDEO_USABLE_HEIGHT, total - desired - sash_offset)
             self.media_pane.sashpos(0, sash)
         except tk.TclError: pass
 
@@ -4719,24 +4717,14 @@ class MainWindow:
         )
 
     def restart_now(self, startup_camera_index: int | None = None) -> None:
-        """Launch the same command line again, then use the normal bounded shutdown."""
-        self._save_config_safely()
-        try:
-            if getattr(sys, "frozen", False):
-                command = [sys.executable, *sys.argv[1:]]
-            else:
-                command = [sys.executable, str(Path(sys.argv[0]).resolve()), *sys.argv[1:]]
-            if startup_camera_index is not None:
-                command.extend(("--startup-camera-index", str(startup_camera_index)))
-            subprocess.Popen(command, cwd=str(Path.cwd()))
-        except OSError as exc:
-            show_themed_info(
-                self.root,
-                "Restart failed" if self.config.general.language != "cs" else "Restart se nezdařil",
-                str(exc),
-            )
-            return
-        self.close()
+        """Restart after the current session has finished its bounded shutdown."""
+        if getattr(sys, "frozen", False):
+            command = [sys.executable, *sys.argv[1:]]
+        else:
+            command = [sys.executable, str(Path(sys.argv[0]).resolve()), *sys.argv[1:]]
+        if startup_camera_index is not None:
+            command.extend(("--startup-camera-index", str(startup_camera_index)))
+        self.close(restart_command=command)
 
     def show_onboarding(self) -> None:
         if self._board_calibration_wizard is not None:
@@ -4754,8 +4742,10 @@ class MainWindow:
             ("Judge and record", "Choose Valid, Foul, Review, or Not decided. The board keeps the athlete and attempt visible.", "Rozhodni a ulož", "Vyber Platný, Přešlap, Kontrola nebo Nerozhodnuto. Tabulka zachová závodníka a pokus."),
             ("Make it yours", "Settings contains hotkeys, camera, board calibration, and the tutorial can be opened again anytime.", "Nastav si aplikaci", "Nastavení obsahuje zkratky, kameru, kalibraci prkna a výukový program lze kdykoli spustit znovu."),
         ]
-        win = tk.Toplevel(self.root); configure_popup(win, self.root); self._onboarding_window = win
-        win.title("Getting started" if lang == "en" else "Začínáme"); win.geometry("560x340"); win.resizable(False, False); win.transient(self.root); win.grab_set()
+        previous_grab = self.root.grab_current()
+        owner = previous_grab if previous_grab is not None else self.root
+        win = tk.Toplevel(owner); configure_popup(win, owner); self._onboarding_window = win
+        win.title("Getting started" if lang == "en" else "Začínáme"); win.geometry("560x340"); win.resizable(False, False); win.transient(owner); win.grab_set()
         body = ttk.Frame(win, style="App.TFrame", padding=26); body.pack(fill="both", expand=True)
         title = ttk.Label(body, style="Title.TLabel", font=("Segoe UI Semibold", 19)); title.pack(anchor="w")
         progress = ttk.Label(body, style="Muted.TLabel"); progress.pack(anchor="w", pady=(4, 18))
@@ -4770,8 +4760,12 @@ class MainWindow:
             next_button.configure(text=("Finish" if i == len(steps) - 1 else "Next") if lang == "en" else ("Dokončit" if i == len(steps) - 1 else "Další"))
         def finish() -> None:
             self.config.general.onboarding_completed = True; self._save_config_safely()
-            try: win.grab_release(); win.destroy()
-            except tk.TclError: pass
+            try:
+                win.destroy()
+                if previous_grab is not None and previous_grab.winfo_exists():
+                    previous_grab.grab_set()
+            except tk.TclError:
+                pass
             self._onboarding_window = None
         def skip() -> None: finish()
         def previous() -> None: index["value"] = max(0, index["value"] - 1); render()
@@ -4886,6 +4880,22 @@ class MainWindow:
             new_config.competition.event_export_enabled = False
             new_config.competition.auto_save_evidence = False
             new_config.display.show_decision_controls = False
+        previous_display = self.config.display
+        fullscreen_changed = new_config.display.fullscreen != previous_display.fullscreen
+        theme_changed = new_config.display.theme != previous_display.theme
+        layout_changed = (
+            new_config.display.layout != previous_display.layout
+            or new_config.display.show_live_preview != previous_display.show_live_preview
+            or new_config.display.comparison_enabled != previous_display.comparison_enabled
+        )
+        menu_changed = (
+            new_config.competition.enabled != self.config.competition.enabled
+            or new_config.competition.event_export_enabled != self.config.competition.event_export_enabled
+            or new_config.display.comparison_enabled != previous_display.comparison_enabled
+            or new_config.hotkeys != self.config.hotkeys
+        )
+        hotkeys_changed = new_config.hotkeys != self.config.hotkeys
+        shuttle_changed = new_config.shuttle != self.config.shuttle
         input_changed = new_config.camera != self.config.camera
         camera_changed = input_changed or new_config.buffer != self.config.buffer
         if input_changed:
@@ -4923,23 +4933,33 @@ class MainWindow:
         self.var_layout.set(new_config.display.layout)
         self.var_theme.set(new_config.display.theme)
         self._sync_calibration_to_canvases()
+        if new_config.display.guide_enabled != previous_display.guide_enabled:
+            for canvas in self._all_video_canvases():
+                canvas.set_guide_enabled(new_config.display.guide_enabled)
         self.replay_canvas.board_roi_visible = new_config.display.board_roi_visible
-        self._apply_theme()
-        self._apply_layout()
+        if theme_changed:
+            self._apply_theme()
+        if fullscreen_changed:
+            self.root.attributes("-fullscreen", new_config.display.fullscreen)
+        if layout_changed:
+            self._apply_layout()
+        elif new_config.display.comparison_offset_frames != previous_display.comparison_offset_frames:
+            self._update_auxiliary_views()
         self._apply_visibility()
         if language_changed:
             self._refresh_ui_language()
-        else:
-            # Menu contents depend on optional feature toggles.
+        elif menu_changed:
             self._build_menu()
         self._refresh_competitor_selector()
         # _apply_visibility positions the sash when the timeline is newly
         # shown. Leave an already-visible sash untouched so merely applying
         # Settings cannot resize the operator's timeline.
-        self._install_hotkeys()
-        self.shuttle.stop()
-        self.shuttle = ShuttleHIDPoller(new_config.shuttle, self.action_queue)
-        self.shuttle.start()
+        if hotkeys_changed:
+            self._install_hotkeys()
+        if shuttle_changed:
+            self.shuttle.stop()
+            self.shuttle = ShuttleHIDPoller(new_config.shuttle, self.action_queue)
+            self.shuttle.start()
         persisted_config = self._config_for_persistence(new_config)
         save_config(persisted_config, self.config_path)
         if camera_changed:
@@ -4979,7 +4999,7 @@ class MainWindow:
             capture_running=self.capture.is_running,
             captured_frames=capture.captured_frames,
             capture_fps=capture.capture_fps,
-            requested_fps=self.config.camera.fps,
+            requested_fps=capture.target_fps or 0.0,
             source_description=capture.source_description,
             last_error=capture.last_error,
             buffer_frame_count=buffer.frame_count,
@@ -5296,40 +5316,58 @@ class MainWindow:
         ttk.Button(footer, text=self._t("camera.help_close"), command=close_help).pack(side="right")
         return dialog
 
-    def open_camera_diagnostic(self) -> None:
-        dialog = tk.Toplevel(self.root)
-        configure_popup(dialog, self.root)
-        dialog.title("Camera diagnostic" if self.config.general.language != "cs" else "Diagnostika kamery")
+    def open_camera_diagnostic(self, parent: tk.Misc | None = None) -> None:
+        owner = parent if parent is not None else self.root
+        language = self.config.general.language
+
+        def label(en: str, cs: str) -> str:
+            return cs if language == "cs" else en
+
+        dialog = tk.Toplevel(owner)
+        configure_popup(dialog, owner)
+        dialog.title(label("Camera diagnostics", "Diagnostika kamery"))
         dialog.geometry("600x430")
         dialog.minsize(520, 360)
-        dialog.transient(self.root)
+        dialog.transient(owner)
+        previous_grab = owner.grab_current()
+        dialog.grab_set()
         text = tk.Text(dialog, wrap="word", relief="flat", padx=14, pady=14)
         text.pack(fill="both", expand=True, padx=12, pady=(12, 6))
+
+        def close() -> None:
+            dialog.destroy()
+            if previous_grab is not None and previous_grab.winfo_exists():
+                previous_grab.grab_set()
 
         def refresh() -> None:
             capture = self.capture.stats()
             buffer = self.buffer.stats()
-            target = max(1.0, self.config.camera.fps)
-            ratio = capture.capture_fps / target if capture.capture_fps else 0.0
+            target = capture.target_fps
+            using_file = self.config.camera.source_type == "file"
+            ratio = capture.capture_fps / target if target else 1.0
             if capture.queue_drops or ratio < .75:
-                recommended = "Quiet / Low-power"
-            elif ratio < .95 or capture.average_encode_ms > (1000 / target) * .6:
-                recommended = "Balanced"
+                recommended = label("Smooth live", "Plynulé živé video")
+            elif ratio < .95 or (target and capture.average_encode_ms > 600 / target):
+                recommended = label("Balanced judging", "Vyvážené rozhodování")
             else:
                 recommended = self.config.performance.preset.title()
             lines = [
-                f"Source: {capture.source_description}",
-                f"Requested mode: {self.config.camera.width} × {self.config.camera.height} @ {self.config.camera.fps:.2f} FPS",
-                f"Measured capture: {capture.capture_fps:.2f} FPS",
-                f"JPEG buffer: {capture.encode_fps:.2f} FPS",
-                f"Average JPEG encode: {capture.average_encode_ms:.2f} ms",
-                f"Queue drops: {capture.queue_drops}",
-                f"Live buffer: {buffer.frame_count} frames / {buffer.duration_seconds:.2f} s / {buffer.memory_bytes / 1024**2:.1f} MB",
-                f"Last error: {capture.last_error or 'None'}",
+                f"{label('Source', 'Zdroj')}: {capture.source_description}",
+                f"{label('Measured capture', 'Naměřené snímání')}: {capture.capture_fps:.2f} FPS",
+                f"{label('JPEG buffer', 'JPEG buffer')}: {capture.encode_fps:.2f} FPS",
+                f"{label('Average JPEG encode', 'Průměrné kódování JPEG')}: {capture.average_encode_ms:.2f} ms",
+                f"{label('Queue drops', 'Zahozené snímky ve frontě')}: {capture.queue_drops}",
+                f"{label('Live buffer', 'Živý buffer')}: {buffer.frame_count} / {buffer.duration_seconds:.2f} s / {buffer.memory_bytes / 1024**2:.1f} MB",
+                f"{label('Last error', 'Poslední chyba')}: {capture.last_error or '—'}",
                 "",
-                f"Recommended performance preset: {recommended}",
-                "The preview workload can be reduced without changing exported evidence quality.",
+                f"{label('Suggested performance profile', 'Doporučený výkonový profil')}: {recommended}",
             ]
+            if not using_file:
+                camera = self.config.camera
+                lines.insert(1, f"{label('Requested mode', 'Požadovaný režim')}: "
+                                f"{camera.width} × {camera.height} @ {camera.fps:.2f} FPS")
+            elif target:
+                lines.insert(1, f"{label('File frame rate', 'Snímková frekvence souboru')}: {target:.2f} FPS")
             text.configure(state="normal")
             text.delete("1.0", "end")
             text.insert("1.0", "\n".join(lines))
@@ -5337,8 +5375,10 @@ class MainWindow:
 
         footer = ttk.Frame(dialog, style="Toolbar.TFrame", padding=8)
         footer.pack(fill="x", padx=12, pady=(0, 12))
-        ttk.Button(footer, text="Refresh", command=refresh).pack(side="left")
-        ttk.Button(footer, text="Close", command=dialog.destroy).pack(side="right")
+        ttk.Button(footer, text=label("Refresh", "Obnovit"), command=refresh).pack(side="left")
+        ttk.Button(footer, text=label("Close", "Zavřít"), command=close).pack(side="right")
+        dialog.protocol("WM_DELETE_WINDOW", close)
+        dialog.bind("<Escape>", lambda _event: close())
         refresh()
 
     # ---------------------------------------------------------- files/help
@@ -5526,12 +5566,13 @@ class MainWindow:
         dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
         self.root.wait_window(dialog)
         return result["plan"]
-    def close(self) -> None:
+    def close(self, *, restart_command: list[str] | None = None) -> None:
         if self._closing: return
         retention = self._show_shutdown_dialog()
         if retention is None:
             return
         self._shutdown_retention_plan = retention
+        self._restart_command = restart_command
         self._closing = True
         self._cancel_projection_worker()
         self._cancel_projection_postroll_check()
@@ -5629,6 +5670,16 @@ class MainWindow:
             if event == "shutdown_done": done = True
         if done or time.perf_counter() - self._shutdown_started > 12.0:
             log_event(self._logger, "shutdown_complete", timed_out=not done, duration_ms=round((time.perf_counter() - self._shutdown_started) * 1000, 2))
+            if self._restart_command is not None:
+                title = self._t("settings.title")
+                try:
+                    if not done:
+                        raise RuntimeError("The previous session did not finish shutting down."
+                                           if self.config.general.language != "cs"
+                                           else "Předchozí relace se nestihla ukončit.")
+                    subprocess.Popen(self._restart_command, cwd=str(Path.cwd()))
+                except (OSError, RuntimeError) as exc:
+                    show_themed_info(self.root, title, str(exc))
             try: self.root.destroy()
             except tk.TclError: pass
             return

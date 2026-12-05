@@ -69,12 +69,14 @@ def test_file_capture_shutdown_leaves_decoder_release_on_the_reader_thread(monke
 
     source = VideoFileSource("camera.avi", loop=False)
     source.cap = Decoder()
+    source.fps = 25.0
     monkeypatch.setattr(source, "open", lambda: None)
-    engine = CaptureEngine(CameraConfig(source_type="file"), BufferConfig(), TimeRingBuffer(1, 16))
+    engine = CaptureEngine(CameraConfig(source_type="file", fps=120), BufferConfig(), TimeRingBuffer(1, 16))
     monkeypatch.setattr(engine, "_make_source", lambda: source)
     engine.start()
     try:
         assert reading.wait(1)
+        assert engine.stats().target_fps == 25.0
         assert "capture" in engine.stop(timeout=.1)
         assert not released.is_set()
     finally:
