@@ -1264,6 +1264,11 @@ class SettingsDialog(tk.Toplevel):
             desc_en=self.tr("settings.athlete_timer_duration_help"),
             desc_cs=self.tr("settings.athlete_timer_duration_help"), impact="low", width=8,
         )
+        autostart = tk.BooleanVar(value=self.working.athlete_timer.start_on_return_live)
+        self._vars["timer_start_on_return_live"] = autostart
+        self._row(f, r + 1, "Start timer on return to Live", "Spustit časomíru při návratu do živého režimu",
+                  autostart, "check", desc_en="Starts a fresh countdown after leaving a frozen attempt.",
+                  desc_cs="Po ukončení zmrazeného pokusu spustí nový odpočet.", impact="low")
 
     def _build_final(self, f: ttk.Frame) -> None:
         r = self._title(f, "Final round", "Finále", "Because this camera tool does not measure distance, finalists are selected manually after qualification.", "Protože tento kamerový nástroj neměří délku, finalisté se po základní části vybírají ručně.")
@@ -1357,12 +1362,24 @@ class SettingsDialog(tk.Toplevel):
         self._vars.update(detection_mode=mode, automatic_sound=sound, assist_width=tk.IntVar(value=a.downscale_width))
         self._row(
             f, r, "Detection mode", "Režim detekce", mode, "combo", modes, impact="high",
-            desc_en="Manual Freeze seeks to the take-off frame. Auto Detect needs board calibration, records Valid from Live, and opens other detections for review.",
-            desc_cs="Ruční zmrazení vyhledá snímek odrazu. Auto Detect vyžaduje kalibraci prkna, v živém režimu zapisuje platné pokusy a ostatní otevře ke kontrole.",
+            desc_en="Manual Freeze seeks to take-off. Auto Detect needs board calibration and freezes every detected attempt.",
+            desc_cs="Ruční zmrazení vyhledá odraz. Auto Detect vyžaduje kalibraci prkna a zmrazí každý zachycený pokus.",
         )
         self._row(f, r + 1, "Sound on likely Foul", "Zvuk při pravděpodobném přešlapu",
                   sound, "check", desc_en="Plays a sound when Auto Detect flags a foul.",
                   desc_cs="Přehraje zvuk, když Auto Detect označí pravděpodobný přešlap.", impact="low")
+        auto_verdicts = tk.BooleanVar(value=a.automatic_verdicts)
+        self._vars["automatic_verdicts"] = auto_verdicts
+        self._row(f, r + 2, "Record automatic verdicts", "Zapisovat automatické verdikty",
+                  auto_verdicts, "check", impact="low",
+                  desc_en="With Auto Detect and judging enabled, records clear Valid or Foul results. Uncertain jumps stay open for review.",
+                  desc_cs="Se zapnutým Auto Detect a rozhodováním zapisuje jednoznačný platný pokus nebo přešlap. Nejisté pokusy zůstanou ke kontrole.")
+        grayscale = tk.BooleanVar(value=self.working.top_view_projection.grayscale_when_live)
+        self._vars["projection_grayscale_live"] = grayscale
+        self._row(f, r + 3, "Fade previous projection to grayscale", "Předchozí projekci ztlumit do odstínů šedi",
+                  grayscale, "check", impact="low",
+                  desc_en="Distinguishes the retained projection from the live camera when you unfreeze.",
+                  desc_cs="Po ukončení zmrazení odliší poslední projekci od živého obrazu kamery.")
 
     def _build_hotkeys(self, f: ttk.Frame) -> None:
         r = self._title(f, "Hotkeys", "Klávesové zkratky", "Shortcuts are captured before focused buttons, so Space always controls Freeze/Live.", "Zkratky se zachytávají před aktivními tlačítky, takže mezerník vždy ovládá Zmrazit/Živě.")
@@ -1541,6 +1558,7 @@ class SettingsDialog(tk.Toplevel):
         c.recovery_prompt_enabled = bool(value("recovery_prompt", c.recovery_prompt_enabled))
         c.event_export_enabled = bool(value("event_export", c.event_export_enabled))
         w.athlete_timer.duration_seconds = int(value("athlete_timer_duration", w.athlete_timer.duration_seconds))
+        w.athlete_timer.start_on_return_live = bool(value("timer_start_on_return_live", w.athlete_timer.start_on_return_live))
         c.final_round_enabled = bool(value("final_enabled", c.final_round_enabled)); c.finalists_count = int(value("finalists_count", c.finalists_count)); c.final_attempts = int(value("final_attempts", c.final_attempts)); c.final_order = str(value("final_order", c.final_order))
         for group, key in (("Boys", "boys_finalists"), ("Girls", "girls_finalists")):
             if key in self._vars:
@@ -1560,6 +1578,8 @@ class SettingsDialog(tk.Toplevel):
             ta.automatic_monitor_enabled = mode == self._txt("Auto Detect", "Auto Detect")
         ta.downscale_width = int(value("assist_width", ta.downscale_width))
         ta.automatic_foul_sound = bool(value("automatic_sound", ta.automatic_foul_sound))
+        ta.automatic_verdicts = bool(value("automatic_verdicts", ta.automatic_verdicts))
+        w.top_view_projection.grayscale_when_live = bool(value("projection_grayscale_live", w.top_view_projection.grayscale_when_live))
         w.hotkeys.enabled = bool(value("hotkeys_enabled", w.hotkeys.enabled)); w.shuttle.enabled = bool(value("shuttle_enabled", w.shuttle.enabled)); w.shuttle.direct_hid = bool(value("direct_hid", w.shuttle.direct_hid))
         if self.shuttle_vars:
             assignments = [(var.get(), button) for button, var in self.shuttle_vars.items() if var.get() != "none"]

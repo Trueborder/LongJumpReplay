@@ -96,6 +96,16 @@ def test_category_settings_dialog_builds_all_pages(monkeypatch):
         assert dialog.apply_close_button.winfo_manager() == "pack"
         assert dialog.footer.winfo_manager() == "grid"
         assert dialog.notebook.select() == str(dialog._pages[page])
+    assert not dialog._vars["automatic_verdicts"].get()
+    assert not dialog._vars["timer_start_on_return_live"].get()
+    assert dialog._vars["projection_grayscale_live"].get()
+    dialog._vars["automatic_verdicts"].set(True)
+    dialog._vars["timer_start_on_return_live"].set(True)
+    dialog._vars["projection_grayscale_live"].set(False)
+    updated = dialog._apply_vars()
+    assert updated.takeoff_assist.automatic_verdicts
+    assert updated.athlete_timer.start_on_return_live
+    assert not updated.top_view_projection.grayscale_when_live
     assert dialog.hotkey_tree.set("timer_toggle", "key") == ""
     dialog._set_settings_view("simple")
     dialog._dirty = False

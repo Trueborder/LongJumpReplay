@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from unittest.mock import patch
+import time
 import tkinter as tk
 
 from src.athlete_timer import AthleteTimerController, AthleteTimerState
@@ -41,7 +42,7 @@ def _config(tmp_path):
     return config, path
 
 
-def test_athlete_timer_gui_workflow_and_rendering(tmp_path):
+def test_athlete_timer_gui_workflow_and_rendering(tmp_path, jpeg_frame):
     config, path = _config(tmp_path)
     root = tk.Tk(); app = MainWindow(root, config, path); messages = []
     app._show_message = lambda message, _seconds=0: messages.append(message)
@@ -65,13 +66,14 @@ def test_athlete_timer_gui_workflow_and_rendering(tmp_path):
         with patch.object(type(app.playback), "freeze_to_new_attempt", return_value=None):
             app.toggle_freeze()
         assert app.athlete_timer.state is AthleteTimerState.RUNNING
-        with patch.object(type(app.playback), "freeze_to_new_attempt", return_value=42):
-            app.toggle_freeze()
+        if app.buffer.newest() is None:
+            jpeg, frame = jpeg_frame
+            app.buffer.append(time.monotonic_ns(), jpeg, frame.shape[1], frame.shape[0])
+        app.toggle_freeze()
         assert app.athlete_timer.state is AthleteTimerState.STOPPED
 
         # Replay-to-Live, manual athlete changes, and duration Apply reset READY.
-        app.playback.mode = PlaybackMode.LIVE_BUFFER
-        app._clear_recordings_mode("live", ask=False)
+        app.return_live()
         assert app.athlete_timer.state is AthleteTimerState.READY
         app.athlete_timer.start(); app._select_competitor_delta(1)
         assert app.athlete_timer.state is AthleteTimerState.READY

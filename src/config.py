@@ -113,6 +113,7 @@ class AttemptsConfig:
 @dataclass(slots=True)
 class AthleteTimerConfig:
     duration_seconds: int = 60
+    start_on_return_live: bool = False
 
 
 @dataclass(slots=True)
@@ -293,6 +294,7 @@ class TakeoffAssistConfig:
     minimum_confidence: float = 0.18
     downscale_width: int = 240
     automatic_monitor_enabled: bool = False
+    automatic_verdicts: bool = False
     automatic_post_action: str = "smart"
     automatic_foul_sound: bool = True
     automatic_analysis_timeout_seconds: float = 5.0
@@ -305,6 +307,7 @@ class TopViewProjectionConfig:
     """Persistent geometry for the local take-off-pad projection."""
 
     enabled: bool = True
+    grayscale_when_live: bool = True
     board_corners: list[list[float]] = field(default_factory=list)
     foul_line: list[list[float]] = field(default_factory=list)
     # Four editable corners surrounding the take-off line.  The two-point

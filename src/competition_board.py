@@ -76,6 +76,7 @@ class CompetitionBoard(ttk.Frame):
         self._group = "Boys"
         self._active_athlete = 1
         self._active_attempt = 1
+        self._review_attempt_id: int | None = None
         self._language = "en"
         self.canvas.bind("<Button-1>", self._click)
         self.canvas.bind("<Double-Button-1>", self._double_click)
@@ -108,6 +109,10 @@ class CompetitionBoard(ttk.Frame):
         self._style_context_menu()
         self.redraw()
 
+    @property
+    def displayed_group(self) -> str:
+        return self._group
+
     def set_data(
         self,
         config: CompetitionConfig,
@@ -118,7 +123,10 @@ class CompetitionBoard(ttk.Frame):
         language: str = "en",
         athlete_labels: dict[int, str] | None = None,
         attempt_values: dict[int, str] | None = None,
+        review_attempt_id: int | None = None,
     ) -> None:
+        review_changed = review_attempt_id != self._review_attempt_id
+        self._review_attempt_id = review_attempt_id
         if group != self._group:
             self._focused_cell = None
             self._focused_group = ""
@@ -133,6 +141,8 @@ class CompetitionBoard(ttk.Frame):
         self._attempt_values = dict(attempt_values or {})
         self._rebuild_context_menu()
         self.redraw()
+        if review_changed and review_attempt_id is not None:
+            self._ensure_cell_visible((active_athlete, active_attempt))
 
     def redraw(self) -> None:
         self.canvas.delete("all")
@@ -172,7 +182,10 @@ class CompetitionBoard(ttk.Frame):
         for attempt in getattr(self, "_attempts", []):
             if attempt.competitor_group == self._group and attempt.competitor_number > 0 and attempt.competitor_attempt_number > 0:
                 existing = by_key.get((attempt.competitor_number, attempt.competitor_attempt_number))
-                if existing is None or attempt.created_wall_time > existing.created_wall_time:
+                if attempt.attempt_id == self._review_attempt_id or (
+                    existing is None or (existing.attempt_id != self._review_attempt_id
+                                         and attempt.created_wall_time > existing.created_wall_time)
+                ):
                     by_key[(attempt.competitor_number, attempt.competitor_attempt_number)] = attempt
 
         finalists = set(config.finalist_numbers_by_group.get(self._group, []))
@@ -203,8 +216,9 @@ class CompetitionBoard(ttk.Frame):
                     fill = p["pending_soft"]
                 cell = (athlete, attempt_no)
                 focused = self._focused_group == self._group and self._focused_cell == cell
-                active = self._focused_cell is None and athlete == self._active_athlete and attempt_no == self._active_attempt
-                outline = p["accent_hover"] if focused else p["accent"] if active else p["border"]
+                reviewing = attempt is not None and attempt.attempt_id == self._review_attempt_id
+                active = reviewing or (self._focused_cell is None and athlete == self._active_athlete and attempt_no == self._active_attempt)
+                outline = p["warning"] if reviewing else p["accent_hover"] if focused else p["accent"] if active else p["border"]
                 line_width = 3 if focused or active else 1
                 rectangle = self.canvas.create_rectangle(x0, y0, x0 + cell_w, y0 + row_h, fill=fill, outline=outline, width=line_width)
                 value = getattr(self, "_attempt_values", {}).get(attempt.attempt_id, "") if attempt else ""

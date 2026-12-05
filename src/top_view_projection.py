@@ -17,7 +17,7 @@ import numpy as np
 from PIL import Image, ImageTk
 
 from .exporter import decode_packet
-from .models import AttemptDecision, FramePacket
+from .models import FramePacket
 from .board_geometry import curved_foul_outline, detect_partial_board
 from .motion_segmentation import foreground_motion_mask
 from .shoe_reconstruction import (
@@ -2448,7 +2448,6 @@ class TopViewProjectionWindow:
         automatic_advisory_status: str = "",
         automatic_advisory_label: str = "",
         automatic_advisory_confidence: float | None = None,
-        on_judge_frame: Callable[[int, int, AttemptDecision], bool] | None = None,
         judge_identity: str = "",
     ) -> None:
         self.master, self.palette, self.language = master, palette, language
@@ -2457,7 +2456,6 @@ class TopViewProjectionWindow:
         self.camera_signature = camera_signature
         self.on_calibration_saved, self.on_confirm, self.on_close = on_calibration_saved, on_confirm, on_close
         self.on_foul_area_saved = on_foul_area_saved
-        self.on_judge_frame = on_judge_frame
         self.judge_identity = judge_identity
         self._saved_foul_area = tuple(tuple(map(float, point)) for point in foul_area)
         self.calibration, self.calibration_warning = calibration, calibration_warning
@@ -3895,18 +3893,6 @@ class TopViewProjectionWindow:
         actions.grid(row=2, column=0, columnspan=2, sticky="ew")
         if self.judge_identity:
             ttk.Label(actions, text=self.judge_identity, style="Title.TLabel").pack(side="left", padx=(0, 12))
-        if self.on_judge_frame is not None:
-            self._split_review_decisions = []
-            for decision, label, style in (
-                (AttemptDecision.VALID, self._text("Valid", "Platný"), "JudgeValid.TButton"),
-                (AttemptDecision.FOUL, self._text("Foul", "Přešlap"), "JudgeFoul.TButton"),
-                (AttemptDecision.REVIEW, self._text("Defer for review", "Odložit ke kontrole"), "JudgeReview.TButton"),
-            ):
-                button = ttk.Button(actions, text=label, style=style,
-                                    command=lambda value=decision: self._judge_review_frame(value))
-                button.pack(side="left", padx=3)
-                button.state(["disabled"])
-                self._split_review_decisions.append(button)
         ttk.Button(actions, text=self._text("Close (Esc)", "Zavřít (Esc)"), command=self.close).pack(side="right")
         ttk.Button(actions, text=self._text("Edit", "Upravit"), command=self._close_split_review).pack(side="right", padx=6)
         self._split_review_photos = []
@@ -3934,12 +3920,6 @@ class TopViewProjectionWindow:
         if self._overhead_result is not None or self._board_result is not None:
             self._update_split_review_result()
 
-    def _judge_review_frame(self, decision: AttemptDecision) -> None:
-        candidate = self._current()
-        if self._board_result is not None and candidate is not None and self.on_judge_frame is not None:
-            if self.on_judge_frame(candidate.frame_index, candidate.timestamp_ns, decision):
-                self.close()
-
     def _update_split_review_progress(self, value: float, label: str) -> None:
         if self._split_review_progress is not None:
             self._split_review_progress.configure(value=max(float(self._split_review_progress["value"]), min(99.0, float(value))))
@@ -3950,9 +3930,6 @@ class TopViewProjectionWindow:
         final_image = self._board_result
         if final_image is None:
             return
-        for button in getattr(self, "_split_review_decisions", ()):
-            if button.winfo_exists():
-                button.state(["!disabled"])
         automatic = self._automatic_verdict_display()
         if automatic is not None:
             badge, colour, confidence = automatic

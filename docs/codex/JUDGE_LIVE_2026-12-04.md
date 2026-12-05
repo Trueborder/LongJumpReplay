@@ -1,5 +1,7 @@
 # Live, Auto Detect, and judge controls
 
+The [current replay workflow](JUDGE_REPLAY_CONTROLS_2026-12-05.md) describes the updated Auto Detect freeze policy, single verdict row, Live projection and timer options.
+
 - Saving a manual verdict immediately returns the replay to Live. Optional distance and wind can be entered in Live. Roster rotation follows the configured advancement rule. An explicit Not decided verdict gives the operator a way to release the attempt for later review.
 - Auto Detect keeps monitoring the camera during replay. A new detection replaces the displayed replay and retains the previous recording in the library under the usual retention rules. If a manual Freeze just preceded detection and already covers the same take-off, Auto Detect reuses that recording. If strict judging blocks the previous roster slot, subsequent detected clips can open for review without being assigned to the wrong athlete.
 - A confident Valid detected in Live is stored against the exact attempt and advisory frame, with verdict source recorded as auto_detect. Foul and unclear evidence open for manual judging. A detection that arrives while frozen stays undecided even when the automatic advice is Valid. Returning to Live manually invalidates pending automatic UI actions, and a late advisory stays attached to its own attempt without reopening it.

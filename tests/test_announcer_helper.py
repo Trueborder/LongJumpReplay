@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+from types import SimpleNamespace
 
 from src.adjudication import AthleteContext
 from src.announcer_helper import announcer_athlete_name
@@ -9,6 +10,7 @@ from src.config import AppConfig, CompetitionConfig, load_config, save_config
 from src.i18n import Translator
 from src.main_window import MainWindow
 from src.models import AttemptDecision, AttemptSession
+from src.playback import PlaybackMode
 
 
 def _attempt(athlete: int, try_no: int) -> AttemptSession:
@@ -122,11 +124,19 @@ def test_frozen_assignment_stays_in_announcer_message():
     app.adjudication = _Roster()
     app.translator = Translator("cs")
     app.announcer_text_var = _Value()
-    app._announcer_frozen_assignment = RosterAssignment("Boys", 1, 1)
+    attempt = _attempt(1, 1)
+    app.playback = SimpleNamespace(mode=PlaybackMode.ATTEMPT, attempt_id=attempt.attempt_id)
+    app.attempts = SimpleNamespace(get_attempt=lambda _: attempt)
 
-    app._refresh_announcer_helper([_attempt(1, 1)], RosterAssignment("Boys", 3, 1))
+    app._refresh_announcer_helper([attempt], RosterAssignment("Boys", 3, 1))
 
     assert app.announcer_text_var.value == "Skáče NOVÁK, připraví se NOVÝ."
+    attempt.rotation_completed = True
+    app._refresh_announcer_helper([attempt], RosterAssignment("Boys", 3, 1))
+    assert app.announcer_text_var.value == "Prohlížíte pokus závodníka NOVÁK. V živém režimu je na řadě TŘETÍ."
+    app.playback.mode = PlaybackMode.LIVE
+    app._refresh_announcer_helper([attempt], RosterAssignment("Boys", 3, 1))
+    assert app.announcer_text_var.value.startswith("Skáče TŘETÍ,")
 
 
 def test_announcer_visibility_setting_round_trips(tmp_path):

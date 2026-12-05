@@ -1,6 +1,11 @@
 import tkinter as tk
+from copy import deepcopy
+
+import pytest
+from PIL import ImageTk
 
 from src.automatic_takeoff import AdvisoryStatus, AutomaticAdvisory, TakeoffEvent
+from src.athlete_timer import AthleteTimerState
 from src.config import AppConfig
 from src.main_window import MainWindow
 from src.models import AttemptDecision, AttemptState
@@ -75,10 +80,10 @@ def test_projection_tab_follows_two_attempts_and_defers_the_displayed_frame(tmp_
                 assert app.playback.attempt_frame_index == motion_frame.frame_index
                 assert app._displayed_timestamp_ns == motion_frame.timestamp_ns
                 assert app._projection_painted[0] == id(motion_frame.image)
-                observed["judging_blocked_in_motion"] = app.projection_buttons[AttemptDecision.REVIEW].instate(["disabled"])
+                observed["judging_blocked_in_motion"] = app.review_button.instate(["disabled"])
                 observed["recording_still_collecting"] = app.attempts.get_attempt(1).state is AttemptState.COLLECTING
-                app.projection_buttons[AttemptDecision.REVIEW].invoke()
-            elif app.projection_buttons[AttemptDecision.REVIEW].instate(["!disabled"]):
+                app.review_button.invoke()
+            elif app.review_button.instate(["!disabled"]):
                 observed["progress_hidden"] = not app.projection_progress.winfo_ismapped()
                 observed["frame"], observed["timestamp"] = preview.frame_index, preview.timestamp_ns
                 observed["restored_main"] = (
@@ -87,14 +92,15 @@ def test_projection_tab_follows_two_attempts_and_defers_the_displayed_frame(tmp_
                     and app._displayed_timestamp_ns == preview.timestamp_ns
                 )
                 observed["visible"] = all(button.winfo_viewable() for button in (app.valid_button, app.foul_button, app.review_button))
-                app.projection_buttons[AttemptDecision.REVIEW].invoke()
+                observed["one_control_row"] = app.freeze_button.winfo_rooty() == app.review_button.winfo_rooty()
+                app.review_button.invoke()
                 state = "second_freeze"
         elif state == "second_freeze" and app.playback.mode is PlaybackMode.LIVE:
             app.freeze_button.invoke()
             state = "second"
         elif (state == "second" and cached and cached[0][0] == 2
-              and app.projection_buttons[AttemptDecision.VALID].instate(["!disabled"])):
-            app.projection_buttons[AttemptDecision.VALID].invoke()
+              and app.valid_button.instate(["!disabled"])):
+            app.valid_button.invoke()
             state = "inspect"
         elif state == "inspect" and app.playback.mode is PlaybackMode.LIVE:
             first, second = app.attempts.attempts()
@@ -107,6 +113,13 @@ def test_projection_tab_follows_two_attempts_and_defers_the_displayed_frame(tmp_
             observed["queue"] = app.attempt_tree.get_children()
             app._open_attempt_from_board(first.attempt_id)
             observed["reopened"] = app.playback.attempt_frame_index
+            observed["review_sync"] = (
+                app.attempt_tree.selection(),
+                app.competition_board._review_attempt_id,
+                app.timeline.model.reference_ns,
+                app.freeze_button.cget("style"),
+            )
+            observed["first_freeze"] = first.freeze_timestamp_ns
             observed["hidden_thumbnails"] = len(thumbnail_requests)
             app.side_notebook.select(app.recordings_tab)
             state = "recordings"
@@ -123,7 +136,8 @@ def test_projection_tab_follows_two_attempts_and_defers_the_displayed_frame(tmp_
     assert observed["stored"] == (observed["frame"], observed["timestamp"])
     assert observed["queue"] == ("1",)
     assert observed["reopened"] == observed["frame"]
-    assert observed["visible"]
+    assert observed["visible"] and observed["one_control_row"]
+    assert observed["review_sync"] == (("1",), 1, observed["first_freeze"], "Warning.TButton")
     assert observed["progress"] and observed["progress_hidden"]
     assert observed["judging_blocked_in_motion"] and observed["restored_main"]
     assert observed["recording_still_collecting"]
@@ -132,11 +146,14 @@ def test_projection_tab_follows_two_attempts_and_defers_the_displayed_frame(tmp_
     assert min(observed["motion_frames"]) < observed["frame"] < max(observed["motion_frames"])
 
 
-def test_live_auto_valid_and_frozen_auto_switch_use_the_exact_attempt(tmp_path, monkeypatch):
+def test_auto_verdicts_freeze_without_advancing_until_live_and_allow_correction(tmp_path, monkeypatch):
     root, app = _window(tmp_path)
     app.config.takeoff_assist.enabled = True
     app.config.takeoff_assist.automatic_monitor_enabled = True
+    app.config.takeoff_assist.automatic_verdicts = True
     app.config.takeoff_assist.automatic_foul_sound = False
+    app.config.athlete_timer.start_on_return_live = True
+    app.athlete_timer.set_duration(47)
     app._takeoff_assist_entitled = True
     # Deliver capture and analysis events explicitly against real buffered synthetic frames.
     monkeypatch.setattr(app.automatic_takeoff, "offer", lambda *_args, **_kwargs: None)
@@ -164,8 +181,12 @@ def test_live_auto_valid_and_frozen_auto_switch_use_the_exact_attempt(tmp_path, 
         record = app.adjudication.get_for_attempt(first)
         observed["auto"] = (record.verdict_source, record.verdict, record.selected_frame_index, record.selected_frame_timestamp_ns)
         observed["exact"] = (index, app.attempts.get_frame(first.attempt_id, index).timestamp_ns)
-        observed["live"] = app.playback.mode is PlaybackMode.LIVE
+        observed["first_frozen"] = app.playback.mode is PlaybackMode.ATTEMPT
+        observed["before_release"] = app.competition.current_competitor()
+        app.return_live()
         observed["next"] = app.competition.current_competitor()
+        timer = app.athlete_timer.snapshot()
+        observed["timer_started"] = (timer.state, timer.remaining_seconds)
         app.toggle_freeze()
         manual = app.attempts.get_attempt(app.playback.attempt_id)
         timestamp = max(manual.freeze_timestamp_ns + 1, app._automatic_events_after_ns)
@@ -176,13 +197,13 @@ def test_live_auto_valid_and_frozen_auto_switch_use_the_exact_attempt(tmp_path, 
     def run_frozen():
         previous_id = app.playback.attempt_id
         detected = detect()
-        index = advise(detected, AdvisoryStatus.VALID)
+        index = advise(detected, AdvisoryStatus.FOUL)
         observed["switched"] = previous_id != detected.attempt_id and app.playback.attempt_id == detected.attempt_id
         observed["selected_frame"] = app.playback.attempt_frame_index == index
         observed["older"] = app.attempts.get_attempt(previous_id).decision
         observed["frozen"] = app.attempts.get_attempt(detected.attempt_id).decision
         observed["assigned"] = detected.competitor_number
-        app.foul_button.invoke()
+        app.valid_button.invoke()
         observed["manual"] = (app.playback.mode, app.attempts.get_attempt(detected.attempt_id).decision)
         app.close()
 
@@ -190,14 +211,50 @@ def test_live_auto_valid_and_frozen_auto_switch_use_the_exact_attempt(tmp_path, 
     root.after(8000, app.close)
     root.mainloop()
     assert observed["auto"] == ("auto_detect", AttemptDecision.VALID.value, *observed["exact"])
-    assert observed["live"] and observed["next"] == 2
+    assert observed["first_frozen"] and observed["before_release"] == 1 and observed["next"] == 2
+    assert observed["timer_started"] == (AthleteTimerState.RUNNING, 47)
     assert observed["same_jump"] and observed["switched"] and observed["selected_frame"]
     assert observed["older"] is AttemptDecision.NOT_DECIDED
-    assert observed["frozen"] is AttemptDecision.NOT_DECIDED
+    assert observed["frozen"] is AttemptDecision.FOUL
     assert observed["assigned"] == 3
-    assert observed["manual"] == (PlaybackMode.LIVE, AttemptDecision.FOUL)
+    assert observed["manual"] == (PlaybackMode.LIVE, AttemptDecision.VALID)
 
+@pytest.mark.parametrize(("automatic", "judging", "status"), [
+    (False, True, AdvisoryStatus.VALID),
+    (True, False, AdvisoryStatus.FOUL),
+    (True, True, AdvisoryStatus.REVIEW),
+])
+def test_auto_detect_freezes_even_without_an_official_verdict(tmp_path, automatic, judging, status):
+    root, app = _window(tmp_path)
+    app.config.takeoff_assist.automatic_verdicts = automatic
+    app.config.competition.decision_controls_enabled = judging
+    app.config.takeoff_assist.automatic_foul_sound = False
+    results = []
 
+    def run():
+        attempt = app.attempts.create_attempt(competitor_group="Boys", competitor_number=1,
+                                              competitor_attempt_number=1, select=False)
+        if attempt is None:
+            root.after(100, run)
+            return
+        app._latest_automatic_pin_id = attempt.attempt_id
+        app._automatic_analysis_ids.add(attempt.attempt_id)
+        app._handle_automatic_takeoff_result(attempt.attempt_id, AutomaticAdvisory(
+            status, .9, attempt.freeze_frame_index, None, None, "test advisory", 0.0,
+        ))
+        attempt = app.attempts.get_attempt(attempt.attempt_id)
+        results.append((app.playback.mode, attempt.decision, attempt.automatic_advisory))
+        app.return_live()
+        results.append((app.playback.mode, app.athlete_timer.snapshot().state))
+        app.close()
+
+    root.after(300, run)
+    root.after(6000, app.close)
+    root.mainloop()
+    assert results == [
+        (PlaybackMode.ATTEMPT, AttemptDecision.NOT_DECIDED, status.value),
+        (PlaybackMode.LIVE, AthleteTimerState.READY),
+    ]
 
 def test_projection_navigation_interrupts_slomo_and_judges_the_shared_cursor(tmp_path, monkeypatch):
     from src import projection_preview
@@ -219,6 +276,8 @@ def test_projection_navigation_interrupts_slomo_and_judges_the_shared_cursor(tmp
         nonlocal state
         cached = app._projection_cached
         if state == "start" and len(app.buffer) >= 12:
+            app.step_frame(-1)
+            assert app.playback.mode is PlaybackMode.LIVE
             app.toggle_freeze()
             state = "motion"
         elif state == "motion" and app._projection_motion_offset is not None and app.playback.attempt_frame_index > 0:
@@ -246,11 +305,33 @@ def test_projection_navigation_interrupts_slomo_and_judges_the_shared_cursor(tmp
                 assert preview.frame_index == observed["seek_index"]
                 assert preview.image is observed["prefetched"].image
                 attempt = app.attempts.get_attempt(app.playback.attempt_id)
-                app.projection_buttons[AttemptDecision.FOUL].invoke()
+                app.foul_button.invoke()
                 record = app.adjudication.get_for_attempt(attempt)
                 observed["saved"] = (record.selected_frame_index, record.selected_frame_timestamp_ns)
                 observed["expected"] = (preview.frame_index, preview.timestamp_ns)
                 observed["live"] = app.playback.mode is PlaybackMode.LIVE
+                observed["live_started_ns"] = app._displayed_timestamp_ns
+                state = "live_fade"
+        elif state == "live_fade" and app._projection_painted and app._projection_painted[-1] == 1.0:
+            image = ImageTk.getimage(app._projection_photo).convert("RGB")
+            channels = [channel.tobytes() for channel in image.split()]
+            observed["grayscale"] = channels[0] == channels[1] == channels[2]
+            assert app.next_frame_button.instate(["!disabled"])
+            app.prev_frame_button.invoke()
+            app.seek_timeline(observed["expected"][1])
+            state = "live_step"
+        elif state == "live_step" and cached and cached[0] == app._projection_requested:
+            if cached[1].frame_index == observed["seek_index"] - 1:
+                observed["isolated"] = (app.playback.mode is PlaybackMode.LIVE and app.timeline.model.is_live
+                                        and app._displayed_timestamp_ns > observed["live_started_ns"])
+                config = deepcopy(app.config)
+                config.top_view_projection.grayscale_when_live = False
+                app.apply_settings(config)
+                observed["color_option"] = app._projection_painted[-1] == 0.0
+                app.side_notebook.select(app.recordings_tab)
+                app.step_frame(-1)
+                observed["hidden"] = app._projection_live_index == observed["seek_index"] - 1
+                state = "done"
                 app.close()
                 return
         root.after(30, drive)
@@ -258,6 +339,9 @@ def test_projection_navigation_interrupts_slomo_and_judges_the_shared_cursor(tmp
     root.after(40, drive)
     root.after(8000, app.close)
     root.mainloop()
+    assert state == "done", (state, observed.keys())
     assert observed["saved"] == observed["expected"]
     assert observed["live"]
+    assert observed["grayscale"] and observed["color_option"]
+    assert observed["isolated"] and observed["hidden"]
     assert len(prepared) == 1

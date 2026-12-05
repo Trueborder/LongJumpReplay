@@ -606,7 +606,7 @@ class ProfessionalTimeline(tk.Canvas):
             self._set_zoom_from_x(event.x)
             return "break"
         region = self._region_for_y(event.y)
-        if model is None or region is None:
+        if model is None or model.is_live or region is None:
             return "break"
         self._drag_region = region
         self._drag_start_x = event.x
@@ -626,7 +626,7 @@ class ProfessionalTimeline(tk.Canvas):
         if self._zoom_dragging:
             self._set_zoom_from_x(event.x)
             return "break"
-        if model is None or self._drag_region is None:
+        if model is None or model.is_live or self._drag_region is None:
             return "break"
         if self._drag_region == "overview":
             self._queue_seek(self._overview_time_at(event.x))

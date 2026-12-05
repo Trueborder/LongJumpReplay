@@ -56,15 +56,19 @@ A Windows-oriented live replay application for reviewing long-jump take-off-boar
 1. Start the camera or use the synthetic source.
 2. Press **Space** to Freeze.
 3. Review with Left/Right or the Shuttle jog wheel.
-4. Optionally mark **Valid**, **Foul**, or **Review**.
-5. Press **Space** again to return Live.
+4. Optionally mark **Valid**, **Foul**, or **Review** using the buttons on the right below the timeline.
+5. Press **Space** to return Live, or save a manual verdict.
 6. By default, an unjudged attempt remains **Not decided** and does not block the next athlete.
 
-Strict judging is optional in **Settings → Attempts & decisions → Require a decision before continuing**.
+Strict judging is optional in **Settings → Judging & evidence → Require a decision before continuing**.
+
+With **Auto Detect**, every detected attempt opens a frozen replay. **Settings → Board & Take-off Assist → Record automatic verdicts** saves clear Valid and Foul results when competition judging is enabled. The referee can still change the verdict. Uncertain detections stay open for review.
+
+Frame controls move the replay and the Projection tab together while frozen. In Live, they move only the visible saved projection. **Fade previous projection to grayscale** is enabled by default and can be changed under **Board & Take-off Assist**.
 
 ## Athlete attempt timer
 
-The far-right header timer is independent of recording and judging. It starts only when the operator clicks it or uses the configurable **Start / stop athlete timer** hotkey (unassigned by default).
+The far-right header timer is independent of recording and judging. Click it or use the configurable **Start / stop athlete timer** hotkey to start it. The hotkey is unassigned by default.
 
 The main header also contains a visible **Pause system** switch. Pausing releases the camera, stops live recording, empties the live RAM buffer, blocks judging controls and timer starts, and creates no new temporary attempt cache. Completed attempts already in the session remain available. **Resume system** reconnects the configured camera and starts with a fresh live buffer.
 
@@ -72,8 +76,8 @@ The main header also contains a visible **Pause system** switch. Pausing release
 - Clicking while running stops the current value; clicking while stopped or expired restarts the full countdown.
 - The final ten seconds are amber, and expiry shows `00:00` in red without sound or an automatic result.
 - A successful Freeze stops a running timer. A failed Freeze leaves it running.
-- Returning from Replay to Live, manually changing athlete, or applying a new duration resets it to READY.
-- The duration is configurable from 1 to 600 seconds in **Settings > Attempts & decisions**.
+- Returning from Replay to Live resets the timer to READY by default. Enable **Start timer on return to Live** to start a fresh countdown at the configured duration instead. Changing athlete or duration resets the timer to READY.
+- The duration is configurable from 1 to 600 seconds in **Settings → Competition**.
 
 The timer is available in competition and judge-only modes and is never written into attempt metadata, evidence, or exports.
 
