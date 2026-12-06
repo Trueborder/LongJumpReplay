@@ -213,8 +213,18 @@ class CompetitionSession:
                 round_number -= self.qualification_limit(assignment.group, assignment.competitor_number)
             return round_number, positions.get(assignment.competitor_number, -1)
 
-        completed_key = rotation_key(completed)
-        return next((assignment for assignment in pending if rotation_key(assignment) > completed_key), pending[0])
+        completed_round = rotation_key(completed)[0]
+        # A round is complete only after every athlete with a slot in that
+        # round has a board record. Do not jump to the next round merely
+        # because its first cell sorts after the athlete who just finished.
+        earliest_round = min(rotation_key(assignment)[0] for assignment in pending)
+        if earliest_round < completed_round:
+            return next(assignment for assignment in pending if rotation_key(assignment)[0] == earliest_round)
+        same_round = [assignment for assignment in pending if rotation_key(assignment)[0] == completed_round]
+        if same_round:
+            return next((assignment for assignment in same_round
+                         if rotation_key(assignment) > rotation_key(completed)), same_round[0])
+        return next(assignment for assignment in pending if rotation_key(assignment)[0] == earliest_round)
 
     def following_assignment(self, attempts: Iterable[AttemptSession], current: RosterAssignment) -> RosterAssignment | None:
         """Return the next announcer target without mutating the competition session."""

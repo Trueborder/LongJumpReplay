@@ -101,7 +101,7 @@ def test_automatic_advisory_is_persisted_separately_from_official_decision(tmp_p
     assert metadata["decision"] == "Not decided"
 
 
-def test_in_progress_attempt_cannot_be_deleted(tmp_path, jpeg_frame):
+def test_explicit_delete_cancels_in_progress_attempt_work(tmp_path, jpeg_frame):
     jpeg, _ = jpeg_frame
     ring = TimeRingBuffer(2, 128)
     ring.append(time.monotonic_ns(), jpeg, 160, 90)
@@ -112,8 +112,10 @@ def test_in_progress_attempt_cannot_be_deleted(tmp_path, jpeg_frame):
     for state in (AttemptState.COLLECTING, AttemptState.ENCODING, AttemptState.EXPORTING):
         with manager._lock:
             manager._find_locked(created.attempt_id).state = state
-        assert not manager.delete(created.attempt_id, force=True)
-        assert manager.get_attempt(created.attempt_id) is not None
+        assert manager.delete(created.attempt_id, force=True)
+        assert manager.get_attempt(created.attempt_id) is None
+        created = manager.create_attempt()
+        assert created is not None
 
 
 def test_encoded_frame_reader_reuses_sequential_decode_and_recent_frames(monkeypatch, tmp_path):

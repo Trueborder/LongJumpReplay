@@ -497,9 +497,13 @@ class AttemptManager:
                 attempt is None
                 or (attempt.selected and not force)
                 or attempt.protected
-                or attempt.state in {AttemptState.COLLECTING, AttemptState.ENCODING, AttemptState.EXPORTING}
             ):
                 return False
+            # An explicit delete cancels an active capture/encode/export. The
+            # workers already check this set before publishing their output.
+            if attempt.state in {AttemptState.ENCODING, AttemptState.EXPORTING}:
+                self._cancelled_attempt_ids.add(attempt_id)
+            self._pending_exports.pop(attempt_id, None)
             self._delete_locked(attempt)
         self.event_queue.put(("attempt_deleted", attempt_id))
         return True

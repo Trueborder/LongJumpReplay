@@ -543,9 +543,6 @@ class MainWindow:
                                          command=self.toggle_timeline, accelerator=self._view_shortcut("toggle_timeline"))
         self.panels_menu.add_checkbutton(label=self._t("menu.status"), variable=self.var_show_status,
                                          command=self.toggle_status_bar)
-        self.panels_menu.add_checkbutton(label=self._t("menu.board"), variable=self.var_show_board,
-                                         command=self.toggle_competition_board, state=competition_state,
-                                         accelerator=self._view_shortcut("toggle_competition_board"))
         self.view_menu.add_cascade(label=self._t("menu.panels"), menu=self.panels_menu)
         self.view_menu.add_checkbutton(label=self._t("menu.live"), variable=self.var_show_live,
                                        command=self.toggle_live_preview, accelerator=self._view_shortcut("toggle_live_preview"))
@@ -593,6 +590,7 @@ class MainWindow:
         self.var_show_board.set(True)
         self.config.display.show_attempts_panel = True
         self.toggle_competition_board()
+        self.root.after_idle(self._ensure_attempts_room)
         self.side_notebook.select(self.board_tab)
 
     def _show_review_queue(self) -> None:
@@ -817,8 +815,10 @@ class MainWindow:
         self.competition_strip.grid(row=0, column=0, sticky="nsew")
         self.wizard_button = ttk.Button(self.competition_strip, text=self._t("button.wizard"), style="Secondary.TButton", command=self.start_competition_wizard)
         self.wizard_button.grid(row=0, column=1, rowspan=3, padx=(8, 0))
+        self.wizard_button.grid_remove()
         self.roster_button = ttk.Button(self.competition_strip, text=self._t("menu.edit_roster"), style="Toolbar.TButton", command=self.open_roster_editor)
         self.roster_button.grid(row=0, column=2, rowspan=3, padx=(4, 0))
+        self.roster_button.grid_remove()
         self.competition_banner = ttk.Label(
             self.competition_strip, textvariable=self.competition_banner_var,
             style="Athlete.TLabel", width=1,
@@ -2278,13 +2278,9 @@ class MainWindow:
         self.competition_context_var.set("  ·  ".join((self._t(role), *context)))
         self.rotation_context_var.set("   |   ".join(rotation))
         show_banner = bool(self.competition_banner.winfo_manager())
-        show_setup = not self._operator_mode and (replay is None or not show_banner)
-        for widget, visible in (
-            (self.wizard_button, show_setup and self.config.competition.wizard_button_visible),
-            (self.roster_button, show_setup and self.config.competition.enabled),
-        ):
-            if bool(visible) != bool(widget.winfo_manager()):
-                widget.grid() if visible else widget.grid_remove()
+        # Setup and roster actions live in the Competition menu so the
+        # athlete header stays focused on identity, timer and rotation.
+        show_setup = False
         inline = self._compact_workspace and not show_setup and bool(rotation)
         layout = (inline, show_setup, show_banner)
         if layout != self._competition_header_layout:
@@ -3755,6 +3751,7 @@ class MainWindow:
                         on_progress=lambda value: self.event_queue.put(("projection_progress", (key, value))),
                         include_motion=include_motion, reference_frame_index=attempt.freeze_frame_index,
                         frame_cache=frames, stop_requested=cancel.is_set,
+                        show_foul_line=bool(display.guide_enabled),
                     )
                     if not cancel.is_set():
                         self.event_queue.put(("projection_preview", (key, preview)))
@@ -4892,14 +4889,15 @@ class MainWindow:
             canvas.set_projection_overlay(board, foul_area)
 
     def toggle_guide(self) -> None:
-        enabled = not self.replay_canvas.guide_enabled; self.config.display.guide_enabled = enabled
-        self.var_show_foul_area.set(enabled)
-        self.replay_canvas.set_guide_enabled(enabled); self.live_canvas.set_guide_enabled(enabled); self._save_config_safely()
+        self.var_show_foul_area.set(not self.var_show_foul_area.get())
+        self.toggle_foul_overlay()
 
     def toggle_foul_overlay(self) -> None:
         enabled = bool(self.var_show_foul_area.get())
         self.config.display.guide_enabled = enabled
         self.replay_canvas.set_guide_enabled(enabled); self.live_canvas.set_guide_enabled(enabled)
+        self._projection_revision += 1
+        self._refresh_projection_preview()
         self._save_config_safely()
 
     def toggle_board_overlay(self) -> None:
@@ -5008,7 +5006,7 @@ class MainWindow:
             total = self.content_pane.winfo_width()
             if total < 640 or not self._attempts_pane_added:
                 return
-            preferred = self.config.display.attempts_panel_width
+            preferred = max(320, self.config.display.attempts_panel_width)
             if self.theme.tk_scaling > 1.4:
                 preferred = max(420, preferred)
             self.content_pane.sashpos(0, total - min(preferred, int(total * .46)))

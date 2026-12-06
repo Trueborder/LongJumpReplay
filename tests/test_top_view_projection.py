@@ -57,6 +57,7 @@ from src.top_view_projection import (
     measure_projected_foot,
     measurement_uncertainty_cm,
     order_board_corners,
+    prepare_board_evidence_renderer,
     project_points_to_pad,
     projection_verdict_text,
     rank_decoded_projection_frames,
@@ -85,6 +86,19 @@ def test_visible_board_projection_keeps_the_landing_strip_and_approach_pixels():
     assert np.count_nonzero((result[:, :, 0] > 200) & (result[:, :, 2] < 30)) > 60
     with pytest.raises(ValueError, match="full-board calibration"):
         measure_projected_foot(((100, 100), (160, 100), (160, 140)), calibration, (540, 300))
+
+
+def test_projection_can_hide_only_the_foul_line_overlay():
+    frame = np.full((360, 640, 3), (55, 75, 120), np.uint8)
+    board = ((100, 70), (540, 70), (540, 290), (100, 290))
+    foul_line = ((100, 175), (540, 175))
+    cv2.fillConvexPoly(frame, np.asarray(board, np.int32), (220, 220, 220))
+    calibration = create_projection_calibration(board, foul_line, (640, 360), "camera")
+    with_line = prepare_board_evidence_renderer((640, 360), calibration, (), ())
+    without_line = prepare_board_evidence_renderer((640, 360), calibration, (), (), show_foul_line=False)
+    red = lambda image: (image[:, :, 2] > 180) & (image[:, :, 1] < 130) & (image[:, :, 0] < 130)
+    assert np.count_nonzero(red(with_line(frame))) > 20
+    assert np.count_nonzero(red(without_line(frame))) == 0
 from src.shoe_reconstruction import (
     ReconstructionCancelled,
     ReconstructionTimedOut,

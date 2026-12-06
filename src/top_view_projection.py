@@ -1355,6 +1355,7 @@ def prepare_board_evidence_renderer(
     *,
     background: np.ndarray | None = None,
     show_overlays: bool = True,
+    show_foul_line: bool = True,
 ) -> Callable[[np.ndarray], np.ndarray]:
     """Reuse the same rectification and overlays throughout a replay."""
     scale = np.asarray(frame_size, np.float32)
@@ -1413,11 +1414,14 @@ def prepare_board_evidence_renderer(
     warp = transform @ homography
     overlays = []
     if show_overlays:
-        for points, closed, colour, thickness in (
-            (strip, True, (135, 125, 245), 1),
-            (shoe, True, (80, 220, 170), 2),
-            (line, False, (80, 90, 250), 2),
-        ):
+        overlay_items = (
+            (strip, True, (135, 125, 245), 1, True),
+            (shoe, True, (80, 220, 170), 2, False),
+            (line, False, (80, 90, 250), 2, True),
+        )
+        for points, closed, colour, thickness, is_foul_line in overlay_items:
+            if is_foul_line and not show_foul_line:
+                continue
             if len(points) >= 2:
                 # The renderer clips ordinary off-canvas points; the numeric
                 # clamp only protects the integer conversion of extreme ones.

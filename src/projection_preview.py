@@ -103,6 +103,7 @@ def _projection_renderer(
     camera_signature: str,
     foul_area: Sequence[Sequence[float]],
     on_progress: Callable[[int], None],
+    show_foul_line: bool,
 ) -> Callable[[np.ndarray], np.ndarray] | None:
     frame, index = media.frame_bgr, media.frame_index
     height, width = frame.shape[:2]
@@ -142,7 +143,10 @@ def _projection_renderer(
         if board is None or line is None:
             return None
         calibration = create_projection_calibration(board, line, (width, height), camera_signature)
-    return prepare_board_evidence_renderer((width, height), calibration, band, (), background=background)
+    return prepare_board_evidence_renderer(
+        (width, height), calibration, band, (), background=background,
+        show_foul_line=show_foul_line,
+    )
 
 
 def build_projection_preview(
@@ -159,6 +163,7 @@ def build_projection_preview(
     reference_frame_index: int | None = None,
     frame_cache: ProjectionFrameCache | None = None,
     stop_requested: Callable[[], bool] = lambda: False,
+    show_foul_line: bool = True,
 ) -> ProjectionPreview:
     frames = frame_cache if frame_cache is not None else ProjectionFrameCache()
     media = read_frame(frame_index)
@@ -169,7 +174,8 @@ def build_projection_preview(
     if frames.renderer is None:
         reference = index if reference_frame_index is None else reference_frame_index
         frames.renderer = _projection_renderer(read_frame, media, reference, fps, roi,
-                                               stored, camera_signature, foul_area, on_progress)
+                                               stored, camera_signature, foul_area, on_progress,
+                                               show_foul_line)
         frames.frame_shape = source.shape
         if frames.renderer is None:
             return ProjectionPreview(index, timestamp, message_key="projection.preview_needs_calibration")

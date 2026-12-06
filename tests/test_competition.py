@@ -69,3 +69,15 @@ def test_advance_uses_completed_cell_when_a_later_attempt_is_already_recorded():
     expected = RosterAssignment("Boys", 2, 1, "qualification")
     assert session.advance(recordings, completed) == expected
     assert session.assignment_for_current(recordings) == expected
+
+
+def test_advance_finishes_every_athlete_in_round_before_starting_next_round():
+    session = CompetitionSession(CompetitionConfig(
+        boys_competitors=4, girls_enabled=False, default_attempts_per_competitor=2,
+    ))
+    # Even if the operator is on attempt two, the first incomplete round-one
+    # cell remains the next assignment until all four have a board record.
+    recordings = [attempt("Boys", 1, 1), attempt("Boys", 1, 2), attempt("Boys", 3, 1)]
+    assert session.next_assignment_after(recordings, RosterAssignment("Boys", 3, 1)) == RosterAssignment("Boys", 4, 1)
+    recordings.append(attempt("Boys", 4, 1))
+    assert session.next_assignment_after(recordings, RosterAssignment("Boys", 4, 1)) == RosterAssignment("Boys", 2, 1)
