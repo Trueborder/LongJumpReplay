@@ -6,7 +6,7 @@ from collections.abc import Callable
 from datetime import datetime
 from functools import lru_cache
 
-from .models import AttemptDecision, TimelineModel
+from .models import TimelineModel
 from .i18n import tr
 from .language_catalog import normalize_language
 from .theme import bind_resize_only
@@ -65,7 +65,6 @@ class ProfessionalTimeline(tk.Canvas):
     OVERVIEW_BOTTOM = 105
     ATTEMPTS_TOP = 111
     ATTEMPTS_BOTTOM = 138
-    ATTEMPT_WIDTH = 62
     SIDE_PAD = 16
     MAX_MAJOR_TICKS = 36
     MAX_MINOR_TICKS = 180
@@ -82,7 +81,6 @@ class ProfessionalTimeline(tk.Canvas):
         max_detail_seconds: float = 3600.0,
         on_zoom_commit: Callable[[float], None] | None = None,
         language: str = "en",
-        on_open_attempt: Callable[[int], None] | None = None,
         **kwargs,
     ) -> None:
         super().__init__(
@@ -98,7 +96,6 @@ class ProfessionalTimeline(tk.Canvas):
         self.language = normalize_language(language)
         self.on_seek = on_seek
         self.on_zoom_commit = on_zoom_commit
-        self.on_open_attempt = on_open_attempt
         self.model: TimelineModel | None = None
         self.detail_seconds = detail_window_seconds
         self.min_detail_seconds = min_detail_seconds
@@ -123,16 +120,10 @@ class ProfessionalTimeline(tk.Canvas):
         self._overview_axis_key = None
         self._rendered_options: dict[int, dict] = {}
         self._visible_counts: dict[int, int] = {}
-        self._attempts: tuple[tuple[int, AttemptDecision], ...] = ()
-        self._active_attempt_id: int | None = None
-        self._active_attempt_index: int | None = None
-        self._reveal_active_attempt = False
-        self._attempt_offset = 0
+        self._attempts = ()
+        self._active_attempt_id = None
         self._attempt_strip_key = None
         self._attempt_cards: list[tuple[int, int]] = []
-        self._attempt_drag = False
-        self._attempt_press_x = 0
-        self._attempt_press_offset = 0
 
         self._create_item_pool()
         bind_resize_only(self, self._on_configure)
@@ -202,20 +193,13 @@ class ProfessionalTimeline(tk.Canvas):
         self._minor_lines = [self.create_line(0, 0, 0, 0, fill=p["border"], state="hidden") for _ in range(self.MAX_MINOR_TICKS)]
         self._marker_lines = [self.create_line(0, 0, 0, 0, fill=p["accent_hover"], dash=(2, 2), state="hidden") for _ in range(self.MAX_MARKERS)]
         self._overview_ticks = [self.create_line(0, 0, 0, 0, fill=p["tick"], state="hidden") for _ in range(self.MAX_OVERVIEW_TICKS)]
-        for key in ("attempts_label", "attempts_left", "attempts_right"):
-            self._items[key] = self.create_text(0, 0, font=("Segoe UI Semibold", 9), state="hidden")
+        self._items["attempts_label"] = self.create_text(0, 0, font=("Segoe UI", 8), state="hidden")
 
-    def set_attempts(self, attempts: tuple[tuple[int, AttemptDecision], ...], active_id: int | None) -> None:
-        if self._attempts == attempts and self._active_attempt_id == active_id:
-            return
-        _, _, capacity = self._attempt_strip_bounds()
-        if active_id is None and len(attempts) > len(self._attempts) and self._attempt_offset + capacity >= len(self._attempts):
-            self._attempt_offset = len(attempts)
-        self._reveal_active_attempt |= self._active_attempt_id != active_id
-        self._active_attempt_id = active_id
-        self._attempts = attempts
-        self._active_attempt_index = next((i for i, (attempt_id, _) in enumerate(attempts) if attempt_id == active_id), None)
-        self.request_render()
+    def set_attempts(self, attempts: tuple, active_id: int | None) -> None:
+        if self._attempts != attempts or self._active_attempt_id != active_id:
+            self._attempts = attempts
+            self._active_attempt_id = active_id
+            self.request_render()
 
     def set_language(self, language: str) -> None:
         self.language = normalize_language(language)
@@ -349,8 +333,6 @@ class ProfessionalTimeline(tk.Canvas):
     def _on_configure(self, event) -> None:
         size = (event.width, event.height)
         if size != self._last_size:
-            if size[0] != self._last_size[0]:
-                self._reveal_active_attempt = True
             self._last_size = size
             self.request_render(force=True)
 
@@ -614,60 +596,35 @@ class ProfessionalTimeline(tk.Canvas):
             t += step
         self._hide_from(self._overview_ticks, i)
 
-    def _attempt_strip_bounds(self, width: int | None = None) -> tuple[int, int, int]:
-        width = max(240, width or self.winfo_width())
-        left, right = self.SIDE_PAD + 93, width - self.SIDE_PAD - 25
-        return left, right, max(1, (right - left) // self.ATTEMPT_WIDTH)
-
     def _render_attempt_strip(self, width: int) -> None:
-        left, right, capacity = self._attempt_strip_bounds(width)
-        if self._reveal_active_attempt and self._active_attempt_index is not None:
-            index = self._active_attempt_index
-            self._attempt_offset = max(index - capacity + 1, min(index, self._attempt_offset))
-        self._reveal_active_attempt = False
-        end_offset = max(0, len(self._attempts) - capacity)
-        self._attempt_offset = max(0, min(self._attempt_offset, end_offset))
-        key = (width, self._attempts, self._attempt_offset, self._active_attempt_id)
+        key = (width, self._attempts, self._active_attempt_id)
         if key == self._attempt_strip_key:
             return
         self._attempt_strip_key = key
-        p = self.palette
-        y = (self.ATTEMPTS_TOP + self.ATTEMPTS_BOTTOM) / 2
         label = self._items["attempts_label"]
-        self.coords(label, self.SIDE_PAD, y)
-        self.itemconfigure(label, anchor="w", fill=p["muted"], state="normal", text=tr(self.language, "timeline.captures"))
-        for side, x, glyph, enabled in (
-            ("left", left - 12, "‹", self._attempt_offset > 0),
-            ("right", right + 12, "›", self._attempt_offset < end_offset),
-        ):
-            item = self._items[f"attempts_{side}"]
-            self.coords(item, x, y)
-            self.itemconfigure(item, state="normal" if end_offset else "hidden", text=glyph,
-                               fill=p["text"] if enabled else p["muted"])
-
-        visible = self._attempts[self._attempt_offset:self._attempt_offset + capacity]
-        for i, (attempt_id, decision) in enumerate(visible):
-            if i == len(self._attempt_cards):
-                self._attempt_cards.append((
-                    self.create_rectangle(0, 0, 0, 0),
-                    self.create_text(0, 0, font=("Segoe UI Semibold", 8)),
-                ))
-            card, label = self._attempt_cards[i]
-            x = left + i * self.ATTEMPT_WIDTH
-            selected = attempt_id == self._active_attempt_id
-            fill = p[{
-                AttemptDecision.VALID: "valid_soft", AttemptDecision.FOUL: "foul_soft",
-                AttemptDecision.REVIEW: "review_soft",
-            }.get(decision, "timeline")]
-            self.coords(card, x, self.ATTEMPTS_TOP + 2, x + self.ATTEMPT_WIDTH - 5, self.ATTEMPTS_BOTTOM - 2)
-            self.itemconfigure(card, state="normal", fill=fill,
-                               outline=p["accent"] if selected else p["border"], width=2 if selected else 1)
-            self.coords(label, x + (self.ATTEMPT_WIDTH - 5) / 2, y)
-            self.itemconfigure(label, state="normal", fill=p["text"],
-                               text=f"{'▶ ' if selected else ''}#{attempt_id:02d}")
-        for card, label in self._attempt_cards[len(visible):]:
-            self.itemconfigure(card, state="hidden")
-            self.itemconfigure(label, state="hidden")
+        self.coords(label, self.SIDE_PAD, (self.ATTEMPTS_TOP + self.ATTEMPTS_BOTTOM) / 2)
+        self.itemconfigure(label, anchor="w", fill=self.palette["muted"],
+                           state="normal", text=tr(self.language, "timeline.captures"))
+        if self._attempts:
+            start = min(item[1] for item in self._attempts)
+            end = max(item[2] for item in self._attempts)
+            left, right = self.SIDE_PAD + 80, width - self.SIDE_PAD
+            for index, (attempt_id, clip_start, clip_end, jump) in enumerate(self._attempts):
+                if index == len(self._attempt_cards):
+                    self._attempt_cards.append((self.create_rectangle(0, 0, 0, 0),
+                                                self.create_line(0, 0, 0, 0)))
+                band, mark = self._attempt_cards[index]
+                x0 = self._time_to_x(clip_start, start, end, left, right)
+                x1 = self._time_to_x(clip_end, start, end, left, right)
+                marker = self._time_to_x(jump, start, end, left, right)
+                self.coords(band, x0, self.ATTEMPTS_TOP + 4, max(x0 + 2, x1), self.ATTEMPTS_BOTTOM - 4)
+                self.itemconfigure(band, state="normal", fill=self.palette["recorded"],
+                                   outline=self.palette["accent"] if attempt_id == self._active_attempt_id else "")
+                self.coords(mark, marker, self.ATTEMPTS_TOP + 2, marker, self.ATTEMPTS_BOTTOM - 2)
+                self.itemconfigure(mark, state="normal", fill=self.palette["prediction"], width=2)
+        for band, mark in self._attempt_cards[len(self._attempts):]:
+            self.itemconfigure(band, state="hidden")
+            self.itemconfigure(mark, state="hidden")
 
     def _set_item_options(self, item: int, **options) -> None:
         previous = self._rendered_options.setdefault(item, {})
@@ -713,17 +670,6 @@ class ProfessionalTimeline(tk.Canvas):
 
     def _on_press(self, event) -> str:
         model = self.model
-        if self.ATTEMPTS_TOP <= event.y <= self.ATTEMPTS_BOTTOM:
-            left, right, _ = self._attempt_strip_bounds()
-            if left <= event.x < right:
-                self._attempt_drag = True
-                self._attempt_press_x = event.x
-                self._attempt_press_offset = self._attempt_offset
-            elif left - 24 <= event.x < left:
-                self._move_attempt_strip(self._attempt_offset - 1)
-            elif right <= event.x < right + 24:
-                self._move_attempt_strip(self._attempt_offset + 1)
-            return "break"
         if self._zoom_region(event.x, event.y):
             self._zoom_dragging = True
             self._set_zoom_from_x(event.x)
@@ -746,10 +692,6 @@ class ProfessionalTimeline(tk.Canvas):
 
     def _on_drag(self, event) -> str:
         model = self.model
-        if self._attempt_drag:
-            delta = round((self._attempt_press_x - event.x) / self.ATTEMPT_WIDTH)
-            self._move_attempt_strip(self._attempt_press_offset + delta)
-            return "break"
         if self._zoom_dragging:
             self._set_zoom_from_x(event.x)
             return "break"
@@ -765,31 +707,12 @@ class ProfessionalTimeline(tk.Canvas):
         return "break"
 
     def _on_release(self, event) -> str:
-        if self._attempt_drag:
-            self._attempt_drag = False
-            left, right, capacity = self._attempt_strip_bounds()
-            if (event is not None and self.on_open_attempt is not None and abs(event.x - self._attempt_press_x) <= 5
-                    and self._attempt_offset == self._attempt_press_offset and left <= event.x < right
-                    and self.ATTEMPTS_TOP <= event.y <= self.ATTEMPTS_BOTTOM):
-                slot, within_card = divmod(event.x - left, self.ATTEMPT_WIDTH)
-                index = self._attempt_offset + slot
-                if slot < capacity and within_card <= self.ATTEMPT_WIDTH - 5 and index < len(self._attempts):
-                    self._queued_seek_ns = None
-                    self.on_open_attempt(self._attempts[index][0])
-            return "break"
         commit_zoom = self._zoom_dragging
         self._drag_region = None
         self._zoom_dragging = False
         if commit_zoom:
             self._commit_zoom()
         return "break"
-
-    def _move_attempt_strip(self, offset: int) -> None:
-        _, _, capacity = self._attempt_strip_bounds()
-        offset = max(0, min(offset, len(self._attempts) - capacity))
-        if offset != self._attempt_offset:
-            self._attempt_offset = offset
-            self.request_render()
 
     def _zoom_bounds(self) -> tuple[float, float]:
         return self.min_detail_seconds, self.max_detail_seconds
@@ -846,16 +769,11 @@ class ProfessionalTimeline(tk.Canvas):
             self.on_seek(timestamp)
 
     def _on_double_click(self, event) -> str:
-        if self.ATTEMPTS_TOP <= event.y <= self.ATTEMPTS_BOTTOM:
-            return self._on_press(event)
         if self._region_for_y(event.y) and self.model and not self.model.is_live and self.model.freeze_ns is not None:
             self._queue_seek(self.model.freeze_ns)
         return "break"
 
     def _on_wheel(self, event) -> str:
-        if self.ATTEMPTS_TOP <= event.y <= self.ATTEMPTS_BOTTOM:
-            self._move_attempt_strip(self._attempt_offset + (-1 if event.delta > 0 else 1))
-            return "break"
         # Fixed-centre zoom. There is no detached detail centre to lose track of.
         factor = .82 if event.delta > 0 else 1.22
         self.detail_seconds = max(self.min_detail_seconds, min(self.max_detail_seconds, self.detail_seconds * factor))

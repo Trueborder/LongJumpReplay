@@ -773,7 +773,6 @@ class MainWindow:
             min_detail_seconds=self.config.timeline.min_detail_seconds,
             max_detail_seconds=self.config.timeline.max_detail_seconds,
             on_zoom_commit=self._commit_timeline_zoom,
-            on_open_attempt=self._open_attempt_from_timeline,
             language=self.config.general.language,
         )
         self.timeline.grid(row=0, column=0, sticky="nsew")
@@ -2355,7 +2354,22 @@ class MainWindow:
 
     def _refresh_timeline_attempts(self, attempts: list[AttemptSession]) -> None:
         active_id = self.playback.attempt_id if self.playback.mode is PlaybackMode.ATTEMPT else None
-        self.timeline.set_attempts(tuple((a.attempt_id, a.decision) for a in attempts if a.frame_count > 0), active_id)
+        segments = []
+        for attempt in attempts:
+            if attempt.frame_count <= 0:
+                continue
+            start = attempt.media_start_wall_time_ns or int(attempt.created_wall_time * 1e9) - max(0, attempt.freeze_timestamp_ns - attempt.start_timestamp_ns)
+            end = start + max(1, attempt.end_timestamp_ns - attempt.start_timestamp_ns)
+            jump_timestamp = attempt.freeze_timestamp_ns
+            if attempt.takeoff_candidate_index is not None:
+                index = attempt.takeoff_candidate_index
+                if 0 <= index < len(attempt.capture_timestamps_ns):
+                    jump_timestamp = attempt.capture_timestamps_ns[index]
+                else:
+                    jump_timestamp = attempt.start_timestamp_ns + int(index / max(1.0, attempt.fps) * 1e9)
+            jump = start + max(0, min(end - start, jump_timestamp - attempt.start_timestamp_ns))
+            segments.append((attempt.attempt_id, start, end, jump))
+        self.timeline.set_attempts(tuple(segments), active_id)
 
     def _refresh_recording_rows(self, attempts: list[AttemptSession], *, include_thumbnails: bool) -> None:
         review_count = sum(a.decision is AttemptDecision.REVIEW for a in attempts)
@@ -3233,11 +3247,6 @@ class MainWindow:
         self._interrupt_projection_for_navigation()
         self.playback.seek_timestamp(timestamp_ns)
         self._refresh_projection_preview()
-
-    def _open_attempt_from_timeline(self, attempt_id: int) -> None:
-        if self._system_paused or not self._trial_action_allowed("replay"):
-            return
-        self._open_attempt_from_board(attempt_id)
 
     def _commit_timeline_zoom(self, seconds: float) -> None:
         value = max(self.config.timeline.min_detail_seconds, min(self.config.timeline.max_detail_seconds, float(seconds)))

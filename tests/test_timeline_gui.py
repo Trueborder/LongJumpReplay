@@ -2,7 +2,7 @@ import tkinter as tk
 from dataclasses import replace
 from types import SimpleNamespace
 
-from src.models import AttemptDecision, TimelineModel
+from src.models import TimelineModel
 from src.theme import DARK
 from src.timeline import ProfessionalTimeline, centered_window
 
@@ -107,57 +107,24 @@ def test_timeline_suspension_coalesces_many_updates():
     root.destroy()
 
 
-def test_capture_strip_browses_the_full_library_without_rebuilding_during_replay():
+def test_saved_segments_and_jump_marks_persist_when_selection_changes():
     root = tk.Tk()
     try:
-        root.geometry("480x154")
-        opened = []
-        timeline = ProfessionalTimeline(root, DARK, lambda _ts: None, on_open_attempt=opened.append)
+        root.geometry("1000x154")
+        timeline = ProfessionalTimeline(root, DARK, lambda _ts: None)
         timeline.pack(fill="both", expand=True)
         root.update()
-        captures = tuple((index, AttemptDecision.VALID) for index in range(1, 41))
-        timeline.set_attempts(captures, None)
+        segments = ((1, 100, 120, 110), (2, 200, 220, 210))
+        timeline.set_attempts(segments, 1)
+        timeline.set_model(_model(15_000_000_000))
         root.update_idletasks()
-        left, _, capacity = timeline._attempt_strip_bounds()
-        y = timeline.ATTEMPTS_TOP + 10
-        assert timeline._attempt_offset == len(captures) - capacity
-
-        def click(x):
-            event = SimpleNamespace(x=x, y=y)
-            timeline._on_press(event)
-            timeline._on_release(event)
-            root.update_idletasks()
-
-        click(left + timeline.ATTEMPT_WIDTH - 2)
-        click(left - 12)
-        assert timeline._attempt_offset == len(captures) - capacity - 1
-        timeline._on_wheel(SimpleNamespace(y=y, delta=120))
+        coordinates = [timeline.coords(band) for band, _ in timeline._attempt_cards]
+        timeline.set_attempts(segments, 2)
+        timeline.set_model(replace(_model(16_000_000_000), is_live=True))
         root.update_idletasks()
-        assert timeline._attempt_offset == len(captures) - capacity - 2
-        start = SimpleNamespace(x=left + 8, y=y)
-        finish = SimpleNamespace(x=start.x + timeline.ATTEMPT_WIDTH, y=y)
-        timeline._on_press(start)
-        timeline._on_drag(finish)
-        timeline._on_release(finish)
-        root.update_idletasks()
-        assert timeline._attempt_offset == len(captures) - capacity - 3
-        assert not opened
-        click(left + 8)
-        assert opened == [timeline._attempt_offset + 1]
-
-        timeline.set_attempts(captures, 1)
-        root.update_idletasks()
-        assert timeline._attempt_offset == 0
-        card, label = timeline._attempt_cards[0]
-        assert timeline.itemcget(label, "text") == "▶ #01"
-        assert timeline.itemcget(card, "outline") == DARK["accent"]
-        items = timeline.find_all()
-        strip_key = timeline._attempt_strip_key
-        for i in range(20):
-            timeline.set_model(_model(15_000_000_000 + i * 8_333_333))
-            root.update_idletasks()
-        assert timeline.find_all() == items
-        assert timeline._attempt_strip_key is strip_key
+        assert [timeline.coords(band) for band, _ in timeline._attempt_cards] == coordinates
+        assert all(timeline.itemcget(mark, "state") == "normal" for _, mark in timeline._attempt_cards)
+        assert timeline.coords(timeline._attempt_cards[0][1])[0] < timeline.coords(timeline._attempt_cards[1][1])[0]
     finally:
         root.destroy()
 

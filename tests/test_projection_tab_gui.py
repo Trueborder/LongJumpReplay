@@ -127,11 +127,7 @@ def test_projection_tab_follows_two_attempts_and_defers_the_displayed_frame(tmp_
             app.review_only.set(True)
             app._refresh_attempts()
             observed["queue"] = app.attempt_tree.get_children()
-            root.update_idletasks()
-            x, _, _ = app.timeline._attempt_strip_bounds()
-            y = app.timeline.ATTEMPTS_TOP + 10
-            app.timeline.event_generate("<ButtonPress-1>", x=x + 8, y=y)
-            app.timeline.event_generate("<ButtonRelease-1>", x=x + 8, y=y)
+            app._open_attempt_from_board(first.attempt_id)
             observed["reopened"] = app.playback.attempt_frame_index
             observed["review_sync"] = (
                 app.attempt_tree.selection(),

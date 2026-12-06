@@ -1200,7 +1200,7 @@ Do not regress these properties:
 - hidden or suspended timeline does no expensive work;
 - dragging and overview seeking remain responsive;
 - window move/resize suspends expensive rendering and resumes with the latest frame.
-- the detail ruler retains a fixed centre playhead, Freeze and evidence markers, and an overview of the active clip. The capture strip below it lists the available recordings and opens them through the shared replay selection path. Its canvas items are pooled up to the visible capacity and kept out of frame-by-frame updates;
+- the detail ruler retains a fixed centre playhead, Freeze and evidence markers, and an overview of the active clip. The lower history shows recorded intervals and jump-frame marks for available captures using wall-clock time, including earlier captures while reviewing a newer one. Capture selection uses the recordings list and competition board;
 - interaction guidance is a dedicated layout row below the canvas, so it cannot be clipped by the ruler height or paned-window sash.
 
 When changing timeline code, run both logic and GUI tests plus `tools/benchmark_timeline.py`.

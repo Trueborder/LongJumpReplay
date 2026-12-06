@@ -1,5 +1,9 @@
 # Timeline capture navigation
 
+## Follow-up
+
+The capture buttons were replaced with a chronological history of recorded video intervals and jump-frame marks. Earlier captures stay visible after returning to Live and when another capture is selected, while they remain available in the attempt library. Wall-clock time places recovered captures alongside current ones. The selected interval has an accent outline. Opening a capture remains available from Recordings and Competition Board. The detail ruler and overview continue to seek within the current frozen capture.
+
 - The Captures strip lists recordings with frames, including recordings outside the live buffer. Click a numbered segment to open its pinned replay frame. Drag, scroll, or use the chevrons to browse the strip. A verdict uses its existing colour and the open capture has an accent border and a playback glyph.
 - Opening a capture follows the shared path used by the board and recordings list, which updates the active replay, Freeze state, and Projection. The ruler and overview scrub the current replay only. In Live, opening a capture explicitly enters replay, and the live capture service keeps recording.
 - The fixed ruler, zoom track, and overview backgrounds update on layout changes. The capture strip updates on changes to the recording list, verdicts, selection, width, or scroll position. Its canvas item pool grows only to visible capacity. Tick updates skip unused hidden items, and overview ticks are reused while their time range stays the same.
