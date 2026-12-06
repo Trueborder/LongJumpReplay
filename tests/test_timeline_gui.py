@@ -47,6 +47,9 @@ def test_timeline_reuses_canvas_items_and_fixed_playhead(tmp_path):
     assert timeline.coords(timeline._items["focus_band"])
     assert timeline.itemcget(timeline._items["freeze_line"], "state") == "hidden"
     assert timeline.itemcget(timeline._items["overview_bg"], "state") == "hidden"
+    assert timeline.itemcget(timeline._items["assist_band"], "state") == "normal"
+    assert timeline.itemcget(timeline._items["prediction_diamond"], "state") == "normal"
+    assert timeline.itemcget(timeline._items["timecode"], "text") == "+0.000s"
     first_x = timeline.coords(timeline._items["fixed_playhead"])[0]
 
     for i in range(120):

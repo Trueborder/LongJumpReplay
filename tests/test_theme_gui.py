@@ -98,7 +98,7 @@ def test_button_system_has_stable_sizes_and_states(theme_name: str) -> None:
         root.update_idletasks()
         assert 20 <= standard.winfo_reqheight() <= 30
         assert len({button.winfo_reqheight() for button in judge_buttons}) == 1
-        assert 20 <= judge_buttons[0].winfo_reqheight() <= 30
+        assert judge_buttons[0].winfo_reqheight() >= 1.5 * standard.winfo_reqheight()
 
         judge_buttons[1].state(["selected"])
         assert judge_buttons[1].instate(["selected"])

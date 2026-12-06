@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-import ctypes
 import logging
 import math
 import os
@@ -28,6 +27,7 @@ from .shoe_reconstruction import (
     estimate_camera_profile,
     reconstruct_shoe_overhead,
 )
+from .i18n import tr
 from .theme import bind_resize_only, center_popup
 
 
@@ -104,40 +104,6 @@ class ProjectionAnalysisResult:
     shoe_search_roi_px: tuple[float, float, float, float] = ()
     shoe_candidate_points_px: tuple[tuple[tuple[float, float], ...], ...] = ()
     foul_area_px: tuple[tuple[float, float], ...] = ()
-
-
-def _client_animations_enabled() -> bool:
-    """Respect Windows' client-area animation preference and test overrides."""
-    override = os.environ.get("LONGJUMPREPLAY_REDUCED_MOTION", "").strip().lower()
-    if override in {"1", "true", "yes", "on"}:
-        return False
-    if os.name != "nt":
-        return True
-    try:
-        enabled = ctypes.c_int(1)
-        # SPI_GETCLIENTAREAANIMATION
-        if ctypes.windll.user32.SystemParametersInfoW(0x1042, 0, ctypes.byref(enabled), 0):
-            return bool(enabled.value)
-    except (AttributeError, OSError):
-        pass
-    return True
-
-
-def _strong_ease_out(progress: float) -> float:
-    """Evaluate cubic-bezier(0.23, 1, 0.32, 1) at a time fraction."""
-    target = max(0.0, min(1.0, float(progress)))
-    low, high = 0.0, 1.0
-    parameter = target
-    for _ in range(10):
-        parameter = (low + high) * .5
-        inverse = 1.0 - parameter
-        x = 3.0 * inverse * inverse * parameter * .23 + 3.0 * inverse * parameter * parameter * .32 + parameter ** 3
-        if x < target:
-            low = parameter
-        else:
-            high = parameter
-    inverse = 1.0 - parameter
-    return 3.0 * inverse * inverse * parameter + 3.0 * inverse * parameter * parameter + parameter ** 3
 
 
 @dataclass(frozen=True, slots=True)
@@ -2476,7 +2442,6 @@ class TopViewProjectionWindow:
         start_fullscreen: bool = False,
         auto_start: bool = True,
         automatic_advisory_status: str = "",
-        automatic_advisory_label: str = "",
         automatic_advisory_confidence: float | None = None,
         judge_identity: str = "",
     ) -> None:
@@ -2493,7 +2458,6 @@ class TopViewProjectionWindow:
         self.reference_frames = [frame for frame in (reference_frames or ()) if frame is not None]
         self._candidate_estimates = dict(candidate_estimates or {})
         self.automatic_advisory_status = str(automatic_advisory_status).strip().lower()
-        self.automatic_advisory_label = str(automatic_advisory_label).strip()
         self.automatic_advisory_confidence = (
             None
             if automatic_advisory_confidence is None
@@ -2539,8 +2503,6 @@ class TopViewProjectionWindow:
         self._split_review_stage_var: tk.StringVar | None = None
         self._split_review_badge: tk.Label | None = None
         self._split_review_detail: tk.Label | None = None
-        self._split_review_reveal_image: np.ndarray | None = None
-        self._split_review_animation_job: str | None = None
         self._brush_trace: list[tuple[float, float]] = []
         self._compute_started_at = 0.0
         self._last_compute_duration_ms = 0.0
@@ -2759,27 +2721,17 @@ class TopViewProjectionWindow:
     def _text(self, english: str, czech: str) -> str:
         return czech if self.language == "cs" else english
 
-    def _automatic_verdict_display(self) -> tuple[str, str, float] | None:
-        """Return the persisted Auto/Takeoff Assist verdict used by the main view."""
+    def _automatic_advisory_display(self) -> tuple[str, str, float] | None:
+        """Show persisted Takeoff Assist output as an advisory."""
         status = getattr(self, "automatic_advisory_status", "")
         if status not in {"valid", "foul", "review"}:
             return None
-        fallback_labels = {
-            "valid": self._text("VALID", "PLATNÝ"),
-            "foul": self._text("FOUL", "PŘEŠLAP"),
-            "review": self._text("REVIEW REQUIRED", "NUTNÁ KONTROLA"),
-        }
-        colours = {
-            "valid": self.palette["live"],
-            "foul": self.palette["danger"],
-            "review": self.palette["warning"],
-        }
-        label = getattr(self, "automatic_advisory_label", "") or fallback_labels[status]
-        confidence = getattr(self, "automatic_advisory_confidence", None)
-        return label, colours[status], 0.0 if confidence is None else float(confidence)
+        label = tr(self.language, f"workspace.assist_title_{status}")
+        score = getattr(self, "automatic_advisory_confidence", None)
+        return label, self.palette["neutral_bg"], 0.0 if score is None else float(score)
 
     def _verdict_display(self, projection_status: str, projection_confidence: float) -> tuple[str, str, float]:
-        automatic = self._automatic_verdict_display()
+        automatic = self._automatic_advisory_display()
         if automatic is not None:
             return automatic
         label = projection_verdict_text(projection_status)
@@ -2870,10 +2822,10 @@ class TopViewProjectionWindow:
         heading.grid(row=0, column=0, sticky="ew", pady=(0, 5))
         ttk.Label(heading, text=title, style="Title.TLabel", font=("Segoe UI Semibold", 12)).pack(side="left")
         if target == "overhead":
-            automatic = self._automatic_verdict_display()
+            automatic = self._automatic_advisory_display()
             initial_badge = automatic[0] if automatic is not None else self._text("WAITING", "ČEKÁ")
             initial_confidence = (
-                self._text(f"Confidence {automatic[2]:.0%}", f"Spolehlivost {automatic[2]:.0%}")
+                tr(self.language, "workspace.detection_score", score=f"{automatic[2]:.0%}")
                 if automatic is not None else ""
             )
             self.result_badge_var = tk.StringVar(value=initial_badge)
@@ -2885,11 +2837,7 @@ class TopViewProjectionWindow:
                 pady=2,
                 font=("Segoe UI Semibold", 10),
                 bg=automatic[1] if automatic is not None else self.palette["surface2"],
-                fg=(
-                    "#ffffff" if automatic is not None and self.automatic_advisory_status in {"valid", "foul"}
-                    else "#111722" if automatic is not None
-                    else self.palette["muted"]
-                ),
+                fg=self.palette["text"],
             )
             self.result_badge.pack(side="left", padx=(12, 7))
             ttk.Label(heading, textvariable=self.result_confidence_var, style="Muted.TLabel").pack(side="left")
@@ -3821,16 +3769,12 @@ class TopViewProjectionWindow:
             ))
             self.progress_frame.grid_remove()
             if target == "board" and self._board_result is not None:
-                automatic = self._automatic_verdict_display()
+                automatic = self._automatic_advisory_display()
                 if automatic is not None:
                     badge, colour, confidence = automatic
                     self.result_badge_var.set(badge)
-                    self.result_confidence_var.set(self._text(
-                        f"Confidence {confidence:.0%}",
-                        f"Spolehlivost {confidence:.0%}",
-                    ))
-                    strong = getattr(self, "automatic_advisory_status", "") in {"valid", "foul"}
-                    self.result_badge.configure(bg=colour, fg="#ffffff" if strong else "#111722")
+                    self.result_confidence_var.set(tr(self.language, "workspace.detection_score", score=f"{confidence:.0%}"))
+                    self.result_badge.configure(bg=colour, fg=self.palette["text"])
                 else:
                     self.result_badge_var.set(self._text("BOARD VIEW", "POHLED NA PRKNO"))
                     self.result_confidence_var.set("")
@@ -3933,8 +3877,6 @@ class TopViewProjectionWindow:
             if holders is None:
                 holders = [[], []]; render.holders = holders
             result = self._board_result
-            if self._split_review_reveal_image is not None:
-                result = self._split_review_reveal_image
             # Animation frames only replace the small computed raster. Avoid
             # repeatedly scaling the large authoritative camera image.
             candidate = self._current()
@@ -3960,28 +3902,19 @@ class TopViewProjectionWindow:
         final_image = self._board_result
         if final_image is None:
             return
-        automatic = self._automatic_verdict_display()
+        automatic = self._automatic_advisory_display()
         if automatic is not None:
             badge, colour, confidence = automatic
-            detail = self._text(f"Confidence {confidence:.0%}", f"Spolehlivost {confidence:.0%}")
+            detail = tr(self.language, "workspace.detection_score", score=f"{confidence:.0%}")
         else:
             badge = self._text("BOARD VIEW", "POHLED NA PRKNO")
             colour = self.palette["accent"]
-            confidence = 1.0
             detail = self._text("Calibrated top-down board view", "Kalibrovaný pohled na prkno shora")
         calibration = getattr(self, "calibration", None)
         if calibration is not None and calibration.visible_board_only:
             detail = self._text("Visible board and line · no cm scale", "Viditelná část prkna a čára · bez měřítka v cm")
-        if _client_animations_enabled() and self._split_review_window is not None and automatic is not None:
-            if self._split_review_stage_var is not None:
-                self._split_review_stage_var.set(self._text("Projection ready.", "Projekce je připravena."))
-            if self._split_review_progress is not None:
-                self._split_review_progress.configure(value=100)
-                self._split_review_progress.pack_forget()
-            self._start_split_review_reveal(final_image, badge, colour, confidence)
-            return
         if self._split_review_badge is not None:
-            self._split_review_badge.configure(text=badge, bg=colour, fg="#101820")
+            self._split_review_badge.configure(text=badge, bg=colour, fg=self.palette["text"])
         if self._split_review_detail is not None:
             self._split_review_detail.configure(text=detail, fg="#b8c5d2")
         if self._split_review_stage_var is not None:
@@ -3991,77 +3924,6 @@ class TopViewProjectionWindow:
             self._split_review_progress.pack_forget()
         if self._split_review_render is not None:
             self._split_review_render()
-    @staticmethod
-    def _blend_hex(first: str, second: str, amount: float) -> str:
-        progress = max(0.0, min(1.0, float(amount)))
-        start = tuple(int(first[index:index + 2], 16) for index in (1, 3, 5))
-        end = tuple(int(second[index:index + 2], 16) for index in (1, 3, 5))
-        values = tuple(round(a + (b - a) * progress) for a, b in zip(start, end))
-        return "#%02x%02x%02x" % values
-
-    def _start_split_review_reveal(self, final_image: np.ndarray, badge: str, colour: str, confidence: float) -> None:
-        """Fade completed pixels, then the existing result text, without blocking Tk."""
-        if self._split_review_animation_job is not None:
-            try:
-                self.window.after_cancel(self._split_review_animation_job)
-            except tk.TclError:
-                pass
-            self._split_review_animation_job = None
-        final = np.ascontiguousarray(final_image)
-        base = np.empty_like(final)
-        base[:] = (12, 17, 24)
-        image_started = time.perf_counter()
-
-        def image_step() -> None:
-            if self._closed or self._split_review_window is None:
-                self._split_review_animation_job = None
-                return
-            progress = min(1.0, (time.perf_counter() - image_started) * 1000.0 / 220.0)
-            eased = _strong_ease_out(progress)
-            self._split_review_reveal_image = cv2.addWeighted(final, eased, base, 1.0 - eased, 0)
-            if self._split_review_render is not None:
-                self._split_review_render()
-            if progress < 1.0:
-                self._split_review_animation_job = self.window.after(16, image_step)
-                return
-            self._split_review_reveal_image = None
-            if self._split_review_badge is not None:
-                self._split_review_badge.configure(text=badge, bg="#111a24", fg="#111a24")
-            if self._split_review_detail is not None:
-                self._split_review_detail.configure(
-                    text=self._text(f"Confidence {confidence:.0%}", f"Spolehlivost {confidence:.0%}"),
-                    fg="#111a24",
-                )
-
-            def begin_text() -> None:
-                text_started = time.perf_counter()
-
-                def text_step() -> None:
-                    if self._closed or self._split_review_window is None:
-                        self._split_review_animation_job = None
-                        return
-                    progress = min(1.0, (time.perf_counter() - text_started) * 1000.0 / 160.0)
-                    eased = _strong_ease_out(progress)
-                    if self._split_review_badge is not None:
-                        self._split_review_badge.configure(
-                            bg=self._blend_hex("#111a24", colour, eased),
-                            fg=self._blend_hex("#111a24", "#101820", eased),
-                        )
-                    if self._split_review_detail is not None:
-                        self._split_review_detail.configure(fg=self._blend_hex("#111a24", "#b8c5d2", eased))
-                    if progress < 1.0:
-                        self._split_review_animation_job = self.window.after(16, text_step)
-                    else:
-                        self._split_review_animation_job = None
-
-                if self._closed or self._split_review_window is None:
-                    self._split_review_animation_job = None
-                    return
-                text_step()
-
-            self._split_review_animation_job = self.window.after(45, begin_text)
-
-        image_step()
 
     def _update_split_review_error(self, message: str) -> None:
         if self._split_review_badge is not None:
@@ -4101,13 +3963,6 @@ class TopViewProjectionWindow:
         self._split_review_stage_var = None
         self._split_review_badge = None
         self._split_review_detail = None
-        self._split_review_reveal_image = None
-        if self._split_review_animation_job is not None:
-            try:
-                self.window.after_cancel(self._split_review_animation_job)
-            except tk.TclError:
-                pass
-            self._split_review_animation_job = None
         if review is not None:
             try:
                 review.destroy()
@@ -4342,7 +4197,7 @@ class TopViewProjectionWindow:
             self._fullscreen_canvas.create_text(26, canvas_height - 36, text=summary, fill="#f2f6fa", anchor="w", font=("Segoe UI", 13, "bold"))
 
     def _measurement_summary(self) -> str:
-        automatic = self._automatic_verdict_display()
+        automatic = self._automatic_advisory_display()
         if automatic is not None:
             return automatic[0]
         if self._overhead_result is not None:

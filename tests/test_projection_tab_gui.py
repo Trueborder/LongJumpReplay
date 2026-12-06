@@ -65,11 +65,15 @@ def test_projection_tab_follows_two_attempts_and_defers_the_displayed_frame(tmp_
         nonlocal state
         cached = app._projection_cached
         canvas = app.projection_canvas
-        if canvas.winfo_viewable():
+        # Initial pane placement may still be settling before the first
+        # Freeze. Measure stability from the first review through the next.
+        if state != "start" and canvas.winfo_viewable():
             observed.setdefault("viewport_sizes", set()).add(canvas.winfo_geometry())
             observed.setdefault("viewport_trace", set()).add((state, canvas.winfo_geometry(), app.content_pane.sashpos(0)))
         if state == "start" and len(app.buffer) >= 8:
             app.freeze_button.invoke()
+            first = app.attempts.get_attempt(1)
+            app.attempts.set_automatic_advisory(1, "foul", .90, first.freeze_frame_index, None, None, "", "", 0.0)
             state = "first"
         elif state == "first" and not allow_projection.is_set():
             if app.projection_progress.winfo_viewable() and int(app.projection_progress.cget("value")) >= 20:
@@ -88,6 +92,12 @@ def test_projection_tab_follows_two_attempts_and_defers_the_displayed_frame(tmp_
                 observed["recording_still_collecting"] = app.attempts.get_attempt(1).state is AttemptState.COLLECTING
                 app.review_button.invoke()
             elif app.review_button.instate(["!disabled"]):
+                observed["advisory"] = app.assist_advisory_var.get()
+                observed["neutral_video_borders"] = all(
+                    int(c.cget("highlightthickness")) == 1 and c.cget("highlightbackground") == app.palette["border"]
+                    for c in (app.replay_canvas, app.live_canvas)
+                )
+                observed["review_name"] = app.competition_banner_var.get()
                 observed["progress_hidden"] = not app.projection_progress.winfo_ismapped()
                 observed["frame"], observed["timestamp"] = preview.frame_index, preview.timestamp_ns
                 observed["restored_main"] = (
@@ -100,6 +110,7 @@ def test_projection_tab_follows_two_attempts_and_defers_the_displayed_frame(tmp_
                 )
                 observed["one_control_row"] = app.freeze_button.winfo_rooty() == app.review_button.winfo_rooty()
                 app.review_button.invoke()
+                observed["duplicate_blocked"] = not app.mark_decision(AttemptDecision.FOUL)
                 state = "second_freeze"
         elif state == "second_freeze" and app.playback.mode is PlaybackMode.LIVE:
             allow_projection.clear()
@@ -135,7 +146,7 @@ def test_projection_tab_follows_two_attempts_and_defers_the_displayed_frame(tmp_
                 app.timeline.model.reference_ns,
                 app.freeze_button.cget("style"),
             )
-            observed["first_freeze"] = first.freeze_timestamp_ns
+            observed["first_freeze"] = app._attempt_frame_timestamp(first, first.automatic_advisory_frame_index)
             observed["hidden_thumbnails"] = len(thumbnail_requests)
             app.side_notebook.select(app.recordings_tab)
             state = "recordings"
@@ -154,6 +165,9 @@ def test_projection_tab_follows_two_attempts_and_defers_the_displayed_frame(tmp_
     root.after(18000, timeout)
     root.mainloop()
     assert state == "recordings", (observed.get("timeout"), observed.keys())
+    assert "Possible foul" in observed["advisory"] and "Detection score 90%" in observed["advisory"]
+    assert observed["neutral_video_borders"] and observed["duplicate_blocked"]
+    assert observed["review_name"] == "Athlete #1"
     assert observed["first"] is AttemptDecision.REVIEW
     assert observed["second"] is AttemptDecision.VALID
     assert observed["stored"] == (observed["frame"], observed["timestamp"])
@@ -162,7 +176,7 @@ def test_projection_tab_follows_two_attempts_and_defers_the_displayed_frame(tmp_
     assert observed["controls_present"] and observed["one_control_row"]
     assert observed["quiet_loading"] and observed["held_previous_frame"]
     assert len(observed["viewport_sizes"]) == 1, observed["viewport_trace"]
-    assert observed["review_sync"] == (("1",), 1, observed["first_freeze"], "Warning.TButton")
+    assert observed["review_sync"] == (("1",), 1, observed["first_freeze"], "Primary.TButton")
     assert observed["progress"] and observed["progress_hidden"]
     assert observed["judging_blocked_in_motion"] and observed["restored_main"]
     assert observed["recording_still_collecting"]

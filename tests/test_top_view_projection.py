@@ -66,8 +66,6 @@ from src.top_view_projection import (
     snap_brush_trace_to_edges,
     smooth_closed_outline,
     unproject_points_from_pad,
-    _client_animations_enabled,
-    _strong_ease_out,
 )
 
 
@@ -99,14 +97,6 @@ def _packet(frame: np.ndarray, index: int) -> FramePacket:
     ok, encoded = cv2.imencode(".jpg", frame)
     assert ok
     return FramePacket(index, index * 10_000_000, encoded.tobytes(), frame.shape[1], frame.shape[0])
-
-
-def test_result_reveal_easing_and_reduced_motion_override(monkeypatch):
-    assert _strong_ease_out(0.0) == pytest.approx(0.0, abs=.01)
-    assert _strong_ease_out(1.0) == pytest.approx(1.0, abs=.01)
-    assert _strong_ease_out(.5) > .5
-    monkeypatch.setenv("LONGJUMPREPLAY_REDUCED_MOTION", "1")
-    assert not _client_animations_enabled()
 
 
 def test_neighbour_outline_tracking_follows_frame_translation():

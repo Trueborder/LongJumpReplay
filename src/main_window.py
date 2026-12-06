@@ -17,6 +17,7 @@ from queue import Empty, Queue
 from threading import Event, Lock, Thread
 import time
 import tkinter as tk
+from tkinter import font as tkfont
 from tkinter import filedialog, ttk
 from typing import Callable
 
@@ -88,7 +89,7 @@ from .top_view_projection import (
     filter_projection_candidates,
     rank_decoded_projection_frames,
 )
-from .theme import ThemeManager, ask_themed_yes_no, bind_resize_only, configure_popup, show_themed_info
+from .theme import FONT_METADATA, SPACE_XS, SPACE_S, SPACE_M, ThemeManager, ask_themed_yes_no, bind_resize_only, configure_popup, show_themed_info
 from .timeline import ProfessionalTimeline, format_wall_time_ns
 from .trial import capabilities_for, record_successful_export, trial_exports_remaining, trial_is_active, trial_status
 from .video_canvas import VideoCanvas
@@ -183,7 +184,7 @@ class MainWindow:
         self._selected_camera_startup_feedback = startup_camera_index is not None
         self.translator = Translator(config.general.language)
         self.root.title(self.translator("app.title"))
-        self.root.minsize(1100, 700)
+        self.root.minsize(900, 620)
         if config.display.window_geometry:
             try: self.root.geometry(config.display.window_geometry)
             except tk.TclError: pass
@@ -246,10 +247,13 @@ class MainWindow:
         self._displayed_timestamp_ns = 0
         self._message_until = 0.0
         self._attempts_pane_added = False
+        self._attempts_sash_pending = False
         self._timeline_pane_added = False
         self._window_interacting = False
         self._window_interaction_job: str | None = None
         self._last_root_size = (0, 0)
+        self._competition_header_layout = None
+        self._compact_workspace = False
         self._calibration_mode = False
         self._board_calibration_wizard: BoardCalibrationWizard | None = None
         self._startup_calibration_opened = False
@@ -277,6 +281,7 @@ class MainWindow:
         self._manual_takeoff_scan_id: int | None = None
         self._projection_revision = 0
         self._projection_painted = None
+        self._projection_caption = None
         self._projection_display_image: np.ndarray | None = None
         self._projection_busy = False
         self._projection_worker_cancel: Event | None = None
@@ -393,7 +398,9 @@ class MainWindow:
         self.var_layout = tk.StringVar(value=d.layout)
         self.var_theme = tk.StringVar(value=d.theme)
         self.camera_selector_var = tk.IntVar(value=self.config.camera.device_index)
-        self.camera_var = tk.StringVar(value="Starting camera…")
+        self.camera_var = tk.StringVar(value=self._t("workspace.input_waiting"))
+        self.capture_state_var = tk.StringVar(value="")
+        self.competition_state_var = tk.StringVar(value="")
         self.clock_var = tk.StringVar(value="")
         self.timer_prefix_var = tk.StringVar(value=self._t("timer.ready"))
         self.timer_value_var = tk.StringVar(value=format_countdown(self.config.athlete_timer.duration_seconds))
@@ -405,6 +412,10 @@ class MainWindow:
         self.camera_warning_var = tk.StringVar(value="")
         self.attempt_summary_var = tk.StringVar(value=self._t("attempts.none"))
         self.competition_banner_var = tk.StringVar(value="")
+        self.competition_context_var = tk.StringVar(value="")
+        self.rotation_context_var = tk.StringVar(value="")
+        self.assist_advisory_var = tk.StringVar(value="")
+        self.decision_status_var = tk.StringVar(value="")
         self.group_var = tk.StringVar(value=self.config.competition.active_group)
         self.competitor_var = tk.StringVar(value=str(self.config.competition.current_competitor_by_group.get(self.config.competition.active_group, 1)))
         self.current_try_var = tk.StringVar(value="Try 1")
@@ -665,7 +676,7 @@ class MainWindow:
         self.root.after(80, poll)
 
     def _style_all_menus(self) -> None:
-        for name in ("file_menu", "camera_menu", "view_menu", "layout_menu", "panels_menu", "overlays_menu", "theme_menu", "help_menu"):
+        for name in ("file_menu", "camera_menu", "view_menu", "layout_menu", "panels_menu", "overlays_menu", "theme_menu", "help_menu", "attempt_context_menu", "recording_actions_menu"):
             menu = getattr(self, name, None)
             if isinstance(menu, tk.Menu):
                 self.theme.style_menu(menu)
@@ -704,20 +715,27 @@ class MainWindow:
 
         header = ttk.Frame(self.outer, style="Toolbar.TFrame", padding=(4, 2))
         header.pack(fill="x", pady=(0, 4))
-        ttk.Label(header, textvariable=self.camera_var, style="Status.TLabel").pack(side="left")
+        header.columnconfigure(0, weight=1)
+        self.input_status_label = ttk.Label(header, textvariable=self.camera_var, style="Status.TLabel", width=1)
+        self.input_status_label.grid(row=0, column=0, sticky="ew")
+        self.capture_state_label = ttk.Label(header, textvariable=self.capture_state_var, style="ContextTitle.TLabel")
+        self.capture_state_label.grid(row=0, column=1, padx=SPACE_S)
+        self.competition_state_label = ttk.Label(header, textvariable=self.competition_state_var, style="ContextTitle.TLabel")
+        self.competition_state_label.grid(row=0, column=2, padx=SPACE_S)
         self.timer_frame = tk.Frame(header, borderwidth=0, highlightthickness=1, cursor="hand2")
-        self.timer_frame.pack(side="right", padx=(12, 0), pady=(1, 0))
+        self.timer_frame.grid(row=0, column=6, padx=(8, 0))
         self.timer_prefix_label = tk.Label(self.timer_frame, textvariable=self.timer_prefix_var, borderwidth=0, cursor="hand2", font=("Segoe UI Semibold", 10))
         self.timer_prefix_label.pack(side="left", padx=(6, 5), pady=3)
         self.timer_value_label = tk.Label(self.timer_frame, textvariable=self.timer_value_var, borderwidth=0, cursor="hand2", font=("Consolas", 12, "bold"))
         self.timer_value_label.pack(side="left", padx=(0, 6), pady=3)
         for widget in (self.timer_frame, self.timer_prefix_label, self.timer_value_label):
             widget.bind("<Button-1>", self._on_timer_click)
-        self.system_pause_button = ttk.Button(header, text=self._t("button.pause_system"), width=14, style="Warning.TButton", command=self.toggle_system_pause)
-        self.system_pause_button.pack(side="right", padx=(12, 0), pady=(1, 0))
-        self.mode_badge = tk.Label(header, textvariable=self.mode_var, width=14, anchor="center", padx=10, pady=4, borderwidth=0, font=("Segoe UI Semibold", 9))
-        self.mode_badge.pack(side="right", padx=(10, 0))
-        ttk.Label(header, textvariable=self.clock_var, style="Muted.TLabel").pack(side="right", pady=(3, 0))
+        self.system_pause_button = ttk.Button(header, text=self._t("button.pause_system"), style="Secondary.TButton", command=self.toggle_system_pause)
+        self.system_pause_button.grid(row=0, column=5, padx=(8, 0))
+        self.mode_badge = tk.Label(header, textvariable=self.mode_var, anchor="center", padx=8, pady=4, borderwidth=0, font=("Segoe UI Semibold", 9))
+        self.mode_badge.grid(row=0, column=3, padx=8)
+        self.clock_label = ttk.Label(header, textvariable=self.clock_var, style="Status.TLabel")
+        self.clock_label.grid(row=0, column=4)
         self._update_athlete_timer_display()
 
         self.warning_banner = tk.Label(self.outer, textvariable=self.warning_var, anchor="w", padx=10, pady=5, font=("Segoe UI Semibold", 9))
@@ -729,26 +747,37 @@ class MainWindow:
                 bg="#5b4300", fg="#fff1b8",
             )
             self.evaluation_banner.pack(fill="x", pady=(0, 8))
-        self.competition_strip = ttk.Frame(self.outer, style="App.TFrame")
-        self.competition_strip.pack(fill="x", pady=(0, 6))
-        self.wizard_button = ttk.Button(self.competition_strip, text=self._t("button.wizard"), style="Primary.TButton", command=self.start_competition_wizard)
-        self.wizard_button.pack(side="left")
-        self.roster_button = ttk.Button(self.competition_strip, text=self._t("menu.edit_roster"), style="Secondary.TButton", command=self.open_roster_editor)
-        self.roster_button.pack(side="left", padx=(8, 0))
-        self.competition_banner = tk.Label(
-            self.competition_strip,
-            textvariable=self.competition_banner_var,
-            anchor="center",
-            padx=10,
-            pady=4,
-            font=("Segoe UI Semibold", 9),
+        self.competition_strip = ttk.Frame(self.outer, style="Toolbar.TFrame", padding=(SPACE_S, SPACE_XS))
+        self.competition_strip.columnconfigure(0, weight=1)
+        self.competition_strip.pack(fill="x", pady=(0, 4))
+        self.wizard_button = ttk.Button(self.competition_strip, text=self._t("button.wizard"), style="Secondary.TButton", command=self.start_competition_wizard)
+        self.wizard_button.grid(row=0, column=1, rowspan=3, padx=(8, 0))
+        self.roster_button = ttk.Button(self.competition_strip, text=self._t("menu.edit_roster"), style="Toolbar.TButton", command=self.open_roster_editor)
+        self.roster_button.grid(row=0, column=2, rowspan=3, padx=(4, 0))
+        self.competition_banner = ttk.Label(
+            self.competition_strip, textvariable=self.competition_banner_var,
+            style="Athlete.TLabel", width=1,
         )
+        self.competition_context = ttk.Label(
+            self.competition_strip, textvariable=self.competition_context_var,
+            style="ContextTitle.TLabel", width=1,
+        )
+        self.rotation_context = ttk.Label(
+            self.competition_strip, textvariable=self.rotation_context_var,
+            style="Status.TLabel", width=1,
+        )
+        for row, label in enumerate((self.competition_context, self.competition_banner, self.rotation_context)):
+            label.grid(row=row, column=0, sticky="ew")
         if self._evaluation_mode:
             self.wizard_button.configure(state="disabled")
 
         self.content_pane = ttk.Panedwindow(self.outer, orient="horizontal")
         self.content_pane.pack(fill="both", expand=True)
-        self.workspace = ttk.Frame(self.content_pane, style="App.TFrame")
+        bind_resize_only(self.content_pane, lambda _event: self.root.after_idle(self._ensure_attempts_room))
+        self.workspace = ttk.Frame(self.content_pane, style="App.TFrame", width=720)
+        # Control and text sizes change with DPI, but they must never renegotiate
+        # the sash and squeeze the other pane after it has been laid out.
+        self.workspace.grid_propagate(False)
         self.attempts_panel = self._build_attempts_panel(self.content_pane)
         self.content_pane.add(self.workspace, weight=5)
         self.workspace.rowconfigure(0, weight=1)
@@ -756,6 +785,7 @@ class MainWindow:
 
         self.media_pane = ttk.Panedwindow(self.workspace, orient="vertical")
         self.media_pane.grid(row=0, column=0, sticky="nsew")
+        bind_resize_only(self.media_pane, self._ensure_timeline_room)
         self.video_host = ttk.Frame(self.media_pane, style="Panel.TFrame", height=520)
         kwargs = self._video_calibration_kwargs()
         self.replay_canvas = VideoCanvas(self.video_host, self.palette, guide_changed=self._guide_changed, calibration_changed=self._calibration_changed, language=self.config.general.language, **kwargs)
@@ -794,17 +824,24 @@ class MainWindow:
         replay_controls = ttk.Frame(self.controls, style="Toolbar.TFrame")
         self.replay_controls = replay_controls
         self.controls.columnconfigure(1, weight=1)
-        replay_controls.grid(row=0, column=0, sticky="w")
+        replay_controls.grid(row=0, column=0, sticky="nw")
         self.freeze_button = ttk.Button(replay_controls, text=self._t("button.freeze"), width=10, style="Primary.TButton", command=self.toggle_freeze)
         # Freeze and Live are one primary toggle. Keep the old attribute as an
         # alias for integrations, but do not create a second visible button.
         self.live_button = self.freeze_button
         self.freeze_button.pack(side="left", padx=(0, 6))
         self.assist_feedback = ttk.Frame(self.controls, style="Toolbar.TFrame")
-        self.assist_feedback.grid(row=1, column=0, columnspan=3, sticky="w")
+        self.assist_feedback.grid(row=1, column=0, columnspan=3, sticky="ew")
+        self.assist_advisory_label = ttk.Label(
+            self.assist_feedback, textvariable=self.assist_advisory_var, style="Assist.TLabel", justify="left",
+        )
+        self.decision_status_label = ttk.Label(
+            self.assist_feedback, textvariable=self.decision_status_var, style="ContextTitle.TLabel",
+        )
         self.assist_warning_label = ttk.Label(self.assist_feedback, textvariable=self.assist_warning_var, style="Warning.TLabel")
         # Keep the failure notice out of the way until a frozen attempt needs it.
         self.assist_warning_label.pack_forget()
+        bind_resize_only(self.assist_feedback, lambda event: self._wrap_assist_feedback(event.width))
         self.prev_frame_button = ttk.Button(replay_controls, text=self._t("button.previous_frame"), style="Toolbar.TButton", command=lambda: self.step_frame(-1))
         self.prev_frame_button.pack(side="left", padx=1)
         self.next_frame_button = ttk.Button(replay_controls, text=self._t("button.next_frame"), style="Toolbar.TButton", command=lambda: self.step_frame(1))
@@ -813,16 +850,15 @@ class MainWindow:
         self.top_view_button.pack(side="left", padx=(1, 8))
 
         self.decision_frame = ttk.Frame(self.controls, style="Toolbar.TFrame")
-        self.not_decided_button = ttk.Button(self.decision_frame, text=self._t("button.not_decided"), style="JudgePending.TButton", command=lambda: self.mark_decision(AttemptDecision.NOT_DECIDED))
-        self.not_decided_button.pack(side="left", padx=(0, 2))
-        self.valid_button = ttk.Button(self.decision_frame, text=self._t("button.valid"), style="JudgeValid.TButton", command=lambda: self.mark_decision(AttemptDecision.VALID))
+        self.valid_button = ttk.Button(self.decision_frame, width=12, style="JudgeValid.TButton", command=lambda: self.mark_decision(AttemptDecision.VALID))
         self.valid_button.pack(side="left", padx=2)
-        self.foul_button = ttk.Button(self.decision_frame, text=self._t("button.foul"), style="JudgeFoul.TButton", command=lambda: self.mark_decision(AttemptDecision.FOUL))
+        self.foul_button = ttk.Button(self.decision_frame, width=12, style="JudgeFoul.TButton", command=lambda: self.mark_decision(AttemptDecision.FOUL))
         self.foul_button.pack(side="left", padx=2)
-        self.review_button = ttk.Button(self.decision_frame, text=self._t("judge.defer_short"), style="JudgeReview.TButton", command=lambda: self.mark_decision(AttemptDecision.REVIEW))
+        self.review_button = ttk.Button(self.decision_frame, style="JudgeReview.TButton", command=lambda: self.mark_decision(AttemptDecision.REVIEW))
         self.review_button.pack(side="left", padx=2)
-        self.decision_frame.grid(row=0, column=2, sticky="e")
-        self.controls.bind("<Configure>", self._fit_review_controls)
+        self.decision_frame.grid(row=0, column=2, sticky="ne")
+        self._refresh_verdict_shortcuts()
+        bind_resize_only(self.controls, self._fit_review_controls)
         self.measurement_frame = ttk.Frame(self.workspace, style="Toolbar.TFrame", padding=(7, 5))
         self.measurement_title_label = ttk.Label(self.measurement_frame, text=self._t("measurement.title"), style="ContextTitle.TLabel")
         self.measurement_title_label.pack(side="left", padx=(0, 12))
@@ -860,23 +896,25 @@ class MainWindow:
         self.status_bar = ttk.Frame(self.workspace, style="Toolbar.TFrame", padding=(10, 5))
         self.status_bar.grid(row=3, column=0, sticky="ew", pady=(5, 0))
         self.status_bar.columnconfigure(0, weight=1)
-        ttk.Label(self.status_bar, textvariable=self.status_var, style="Status.TLabel", anchor="w").grid(row=0, column=0, sticky="ew")
+        self.diagnostics_label = ttk.Label(self.status_bar, textvariable=self.status_var, style="Status.TLabel", anchor="w", width=1)
+        self.diagnostics_label.grid(row=0, column=0, columnspan=5, sticky="ew")
         self.camera_warning_label = ttk.Label(
             self.status_bar, textvariable=self.camera_warning_var,
             style="StatusWarning.TLabel", anchor="e",
         )
-        self.camera_warning_label.grid(row=0, column=1, sticky="e", padx=(10, 0))
+        self.camera_warning_label.grid(row=1, column=0, sticky="w")
+        self.camera_warning_label.grid_remove()
         self.task_status_var = tk.StringVar(value="")
         self.task_status_button = ttk.Button(
             self.status_bar, textvariable=self.task_status_var,
             style="Toolbar.TButton", command=self._show_task_drawer,
         )
-        self.task_status_button.grid(row=0, column=2, sticky="e", padx=(10, 0))
+        self.task_status_button.grid(row=1, column=2, sticky="e", padx=(10, 0))
         self.task_status_button.grid_remove()
         self.status_progress = ttk.Progressbar(self.status_bar, mode="indeterminate", length=110)
-        self.status_progress.grid(row=0, column=3, sticky="e", padx=(12, 0))
+        self.status_progress.grid(row=1, column=3, sticky="e", padx=(12, 0))
         self.status_progress.grid_remove()
-        ttk.Label(self.status_bar, textvariable=self.message_var, style="Status.TLabel", anchor="e").grid(row=0, column=4, sticky="e", padx=(12, 0))
+        ttk.Label(self.status_bar, textvariable=self.message_var, style="Status.TLabel", anchor="w", width=1).grid(row=2, column=0, columnspan=5, sticky="ew")
 
     def _video_calibration_kwargs(self) -> dict:
         d = self.config.display
@@ -899,13 +937,15 @@ class MainWindow:
         # Share the sash width across tabs without renegotiating pane sizes
         # when status, recordings or board content changes.
         frame.pack_propagate(False)
-        top = ttk.Frame(frame, style="Panel.TFrame")
-        top.pack(fill="x", pady=(0, 6))
+        top = self.attempts_heading = ttk.Frame(frame, style="Panel.TFrame")
+        top.pack(fill="x", pady=(0, SPACE_XS))
         self.attempts_title_label = ttk.Label(top, text=self._t("attempts.title"), style="PanelTitle.TLabel")
         self.attempts_title_label.pack(side="left")
         ttk.Label(top, textvariable=self.attempt_summary_var, style="Muted.TLabel").pack(side="right")
 
-        self.side_notebook = ttk.Notebook(frame)
+        self.side_notebook = ttk.Notebook(frame, style="Workspace.TNotebook")
+        self.side_notebook.enable_traversal()
+        bind_resize_only(self.side_notebook, lambda event: self._fit_workspace_tabs(event.width))
         self.recordings_tab = ttk.Frame(self.side_notebook, style="Panel.TFrame", padding=(2, 4))
         self.board_tab = ttk.Frame(self.side_notebook, style="Panel.TFrame", padding=(2, 4))
         self.performance_tab = ttk.Frame(self.side_notebook, style="Panel.TFrame", padding=(2, 4))
@@ -917,16 +957,15 @@ class MainWindow:
         self.side_notebook.bind("<<NotebookTabChanged>>", self._workspace_tab_changed)
         self.projection_status = tk.Label(
             self.projection_tab, text=self._t("projection.preview_waiting"),
-            bg=self.palette["surface"], fg=self.palette["muted"],
-            width=1, height=5, anchor="nw", justify="left", borderwidth=0, padx=0, pady=0,
+            bg=self.palette["surface"], fg=self.palette["muted"], font=FONT_METADATA,
+            width=1, height=2, anchor="nw", justify="left", borderwidth=0, padx=4, pady=2,
         )
-        self.projection_status.pack(fill="x", pady=(1, 5))
-        self.projection_status.bind("<Configure>", lambda event: self.projection_status.configure(wraplength=event.width))
+        self.projection_status.pack(fill="x")
         progress_space = ttk.Frame(self.projection_tab, style="Panel.TFrame")
-        self.projection_progress = ttk.Progressbar(progress_space, mode="determinate", maximum=100)
+        self.projection_progress = ttk.Progressbar(progress_space, mode="determinate", maximum=100, style="Projection.Horizontal.TProgressbar")
         # Keep the native progress bar's space reserved so loading cannot move the image.
-        progress_space.configure(height=self.projection_progress.winfo_reqheight())
-        progress_space.pack(fill="x", pady=(0, 5))
+        progress_space.configure(height=4)
+        progress_space.pack(fill="x")
         self.projection_canvas = tk.Canvas(self.projection_tab, width=1, height=1,
                                            bg=self.palette["video"], highlightthickness=0)
         self.projection_canvas.pack(fill="both", expand=True)
@@ -961,6 +1000,9 @@ class MainWindow:
         ]
         for key, label, width in specs:
             tree.heading(key, text=label); tree.column(key, width=width, anchor="center", stretch=key in {"result", "media"})
+        column_scroll = ttk.Scrollbar(self.recordings_tab, orient="horizontal", command=tree.xview)
+        column_scroll.pack(side="bottom", fill="x")
+        tree.configure(xscrollcommand=column_scroll.set)
         tree.pack(fill="both", expand=True)
         tree.bind("<<TreeviewSelect>>", self._attempt_tree_selected)
         tree.bind("<Double-1>", self._open_attempt_editor_from_tree)
@@ -1019,18 +1061,20 @@ class MainWindow:
 
         footer = ttk.Frame(frame, style="Panel.TFrame")
         self.attempts_footer = footer
-        row = ttk.Frame(footer, style="Panel.TFrame"); row.pack(fill="x")
-        for column in range(4):
-            row.columnconfigure(column, weight=1, uniform="attempt-actions")
-        self.open_attempt_button = ttk.Button(row, text=self._t("attempts.open"), command=self._open_attempt_from_recordings, style="Neutral.TButton")
+        footer.columnconfigure(0, weight=1)
+        footer.columnconfigure(1, weight=1)
+        self.open_attempt_button = ttk.Button(footer, text=self._t("attempts.open"), command=self._open_attempt_from_recordings, style="Secondary.TButton")
         self.open_attempt_button.grid(row=0, column=0, sticky="ew")
-        self.export_button = ttk.Button(row, text=self._t("attempts.export"), command=self.export_current_attempt, style="Neutral.TButton")
-        self.export_button.grid(row=0, column=1, sticky="ew", padx=5)
-        self.delete_button = ttk.Button(row, text=self._t("attempts.delete"), command=self.delete_current_attempt, style="Neutral.TButton")
-        self.delete_button.grid(row=0, column=2, sticky="ew")
-        self.clear_button = ttk.Button(row, text=self._t("attempts.clear"), command=self.clear_all_recordings, style="Neutral.TButton")
-        self.clear_button.grid(row=0, column=3, sticky="ew", padx=(5, 0))
-        for button in (self.open_attempt_button, self.export_button, self.delete_button, self.clear_button):
+        self.export_button = ttk.Button(footer, text=self._t("attempts.export"), command=self.export_current_attempt, style="Secondary.TButton")
+        self.export_button.grid(row=0, column=1, sticky="ew", padx=4)
+        self.recording_actions = ttk.Menubutton(footer, text=self._t("workspace.more"))
+        self.recording_actions.grid(row=0, column=2, sticky="e")
+        self.recording_actions_menu = tk.Menu(self.recording_actions, tearoff=False)
+        self.recording_actions_menu.add_command(label=self._t("attempts.delete"), command=self.delete_current_attempt, state="disabled")
+        self.recording_actions_menu.add_command(label=self._t("attempts.clear"), command=self.clear_all_recordings, state="disabled")
+        self.recording_actions.configure(menu=self.recording_actions_menu)
+        self.theme.style_menu(self.recording_actions_menu)
+        for button in (self.open_attempt_button, self.export_button):
             button.state(["disabled"])
 
         self.announcer_frame = ttk.LabelFrame(
@@ -1356,7 +1400,7 @@ class MainWindow:
         signature = (
             self._system_paused, self._system_pause_transition, self.playback.mode,
             self._camera_starting, self._camera_input_timed_out, self._displayed_bgr is None,
-            bool(stats.last_error), stats.captured_frames == 0, round(stats.capture_fps, 1),
+            bool(stats.last_error), self._input_receiving_frames(),
             self._selected_action_attempt_id,
         )
         if signature != self._idle_video_signature:
@@ -1400,12 +1444,39 @@ class MainWindow:
             except tk.TclError: return
         if size == self._last_root_size: return
         self._last_root_size = size
+        self._fit_workspace_size(*size)
         self._begin_window_interaction()
         if self._window_interaction_job is not None:
             try: self.root.after_cancel(self._window_interaction_job)
             except tk.TclError: pass
         try: self._window_interaction_job = self.root.after(140, self._end_window_interaction)
         except tk.TclError: self._window_interaction_job = None
+
+    def _fit_workspace_size(self, width: int, height: int) -> None:
+        clock_visible = width >= 1400 or self.theme.tk_scaling <= 1.4
+        if clock_visible != bool(self.clock_label.winfo_manager()):
+            self.clock_label.grid() if clock_visible else self.clock_label.grid_remove()
+        short = height < 760 and self.theme.tk_scaling > 1.4
+        if short != self._compact_workspace:
+            self._compact_workspace = short
+            self._refresh_current_try(update_sidebar=False)
+        label_style = "Compact.Status.TLabel" if short else "Status.TLabel"
+        for label in (self.input_status_label, self.diagnostics_label):
+            if label.cget("style") != label_style:
+                label.configure(style=label_style)
+        header_style = "Compact.Status.TLabel" if short else "ContextTitle.TLabel"
+        for label in (self.capture_state_label, self.competition_state_label):
+            if label.cget("style") != header_style:
+                label.configure(style=header_style)
+        prefix = "Compact." if short else ""
+        for button, role in ((self.valid_button, "JudgeValid"), (self.foul_button, "JudgeFoul"),
+                             (self.review_button, "JudgeReview")):
+            style = f"{prefix}{role}.TButton"
+            if button.cget("style") != style:
+                button.configure(style=style)
+        athlete_style = "Compact.Athlete.TLabel" if short else "Athlete.TLabel"
+        if self.competition_banner.cget("style") != athlete_style:
+            self.competition_banner.configure(style=athlete_style)
 
     def _all_video_canvases(self) -> tuple[VideoCanvas, ...]:
         return (self.replay_canvas, self.live_canvas, self.board_canvas, self.comparison_prev_canvas, self.comparison_next_canvas)
@@ -1423,7 +1494,10 @@ class MainWindow:
         for canvas in self._all_video_canvases(): canvas.set_render_suspended(False)
         self.timeline.set_render_suspended(False)
         self._last_timeline_update = self._last_stats_update = self._last_attempts_refresh = 0.0
-        self._update_video_labels(); self._update_timeline(); self._update_status()
+        self._update_video_labels()
+        if self.timeline.model is not None or len(self.buffer):
+            self._update_timeline()
+        self._update_status()
 
     # -------------------------------------------------------------- rendering
     def _playback_key(self):
@@ -1461,15 +1535,20 @@ class MainWindow:
         self._update_judging_controls()
         p = self.palette; stats = self.capture.stats()
         freeze_text = self._t("button.freeze" if self.playback.mode is PlaybackMode.LIVE else "button.live")
-        freeze_style = "Primary.TButton" if self.playback.mode is PlaybackMode.LIVE else "Warning.TButton"
-        if self.freeze_button.cget("text") != freeze_text or self.freeze_button.cget("style") != freeze_style:
-            self.freeze_button.configure(text=freeze_text, style=freeze_style)
+        if self.freeze_button.cget("text") != freeze_text:
+            self.freeze_button.configure(text=freeze_text)
+        mode_key = {
+            PlaybackMode.LIVE: "workspace.playback_live",
+            PlaybackMode.LIVE_BUFFER: "workspace.playback_buffer",
+            PlaybackMode.ATTEMPT: "workspace.playback_review",
+        }[self.playback.mode]
+        self._set_mode_feedback(self._t(mode_key), p["selection"], p["text"])
         if self._system_paused:
             self._update_camera_input_overlay(False)
-            self._set_mode_feedback(self._t("mode.paused"), p["muted"], "#ffffff")
             self.live_canvas.set_status(self._t("mode.paused"), p["muted"])
-            self.replay_canvas.set_status(self._t("mode.paused"), p["muted"], self._t("system.paused_status"))
-            return
+            if self.playback.mode is PlaybackMode.LIVE:
+                self.replay_canvas.set_status(self._t("mode.paused"), p["muted"])
+                return
         no_video = (
             self.playback.mode is PlaybackMode.LIVE
             and self._displayed_bgr is None
@@ -1477,34 +1556,56 @@ class MainWindow:
             and (self._camera_input_timed_out or bool(stats.last_error) or stats.captured_frames == 0)
         )
         self._update_camera_input_overlay(no_video)
-        automatic_status = self._automatic_monitor_overlay()
-        live_status = f"● LIVE · {stats.capture_fps:5.1f} fps"
-        if automatic_status:
-            live_status = f"{live_status} · {automatic_status}"
-        self.live_canvas.set_status(live_status, p["live"])
+        receiving = self._input_receiving_frames()
+        if not self._system_paused:
+            live_key = "mode.live" if receiving else "workspace.no_signal"
+            color = p["live"] if receiving else p["muted"]
+            self.live_canvas.set_status(self._t(live_key), color)
         if self.playback.mode is PlaybackMode.LIVE:
-            self._set_mode_feedback(self._t("mode.live"), p["live"], "#ffffff")
-            replay_status = f"● {self._t('overlay.live_review')}"
-            if automatic_status:
-                replay_status = f"{replay_status} · {automatic_status}"
-            self.replay_canvas.set_status(replay_status, p["live"], self._t("overlay.zoom_help"))
+            self.replay_canvas.set_status(self._t(live_key), color)
         elif self.playback.mode is PlaybackMode.LIVE_BUFFER:
             packet, newest = self.buffer.get(self.playback.live_seq), self.buffer.newest()
             offset = ((packet.timestamp_ns - newest.timestamp_ns) / 1e9) if packet and newest else 0
-            self._set_mode_feedback(self._t("overlay.buffer_review"), p["warning"], "#111111")
-            self.replay_canvas.set_status(f"{self._t("overlay.buffer")} · {offset:+.3f} s", p["warning"], self._t("overlay.frame_help"))
+            self.replay_canvas.set_status(f"{self._t('overlay.buffer')} · {offset:+.3f} s", p["text"])
         else:
             attempt = self.attempts.get_attempt(self.playback.attempt_id or -1)
-            label = f"{self._t("overlay.attempt")} #{attempt.attempt_id:02d}" if attempt else self._t("overlay.attempt")
-            self._set_mode_feedback(label, p["warning"], "#111111")
             if attempt:
-                rel = (self._displayed_timestamp_ns - attempt.freeze_timestamp_ns) / 1e9
-                assist = f" · {self._t("overlay.assist")} {attempt.takeoff_confidence:.0%}" if attempt.takeoff_candidate_index is not None and self.config.display.show_takeoff_assist_badge else ""
-                wall_ns = attempt.media_start_wall_time_ns + max(0, self._displayed_timestamp_ns - attempt.start_timestamp_ns) if attempt.media_start_wall_time_ns else 0
-                wall = format_wall_time_ns(wall_ns) if wall_ns else f"+{rel:.3f}s"
-                secondary = f"{self._attempt_roster_display(attempt)} · {wall} · {self._t("overlay.frame")} {self.playback.attempt_frame_index + 1}/{max(1, attempt.frame_count)} · {self._decision_display(attempt.decision)}{assist}"
-                color = self._decision_color(attempt.decision)
-                self.replay_canvas.set_status(label, color, secondary)
+                frame = self.playback.attempt_frame_index + 1
+                anchor = attempt.automatic_advisory_frame_index
+                if anchor is None:
+                    anchor = attempt.takeoff_candidate_index
+                if anchor is None:
+                    anchor = attempt.freeze_frame_index
+                offset = (self._displayed_timestamp_ns - self._attempt_frame_timestamp(attempt, anchor)) / 1e9
+                label = self._t("workspace.recorded_frame", recording=attempt.attempt_id, frame=frame,
+                                total=max(1, attempt.frame_count), offset=f"{offset:+.3f}")
+                self.replay_canvas.set_status(label, p["text"])
+
+    def _input_receiving_frames(self) -> bool:
+        _, timestamp_ns, _ = self.capture.latest.get()
+        return bool(self.capture.is_running and timestamp_ns
+                    and time.monotonic_ns() - timestamp_ns < 2_000_000_000)
+
+    def _capture_workspace_state(self) -> tuple[str, str]:
+        receiving = self._input_receiving_frames()
+        if self._system_paused:
+            return self._t("workspace.input_stopped"), self._t("workspace.acquisition_paused")
+        if not receiving:
+            key = "workspace.input_waiting" if self._camera_starting else "workspace.input_stopped"
+            return self._t(key), self._t("workspace.acquisition_idle")
+        active_id = self._latest_automatic_pin_id or self.playback.attempt_id
+        attempt = self.attempts.get_attempt(active_id or -1)
+        if attempt and attempt.state is AttemptState.COLLECTING:
+            key = "workspace.capture_recording"
+        elif attempt and (attempt.state is AttemptState.ENCODING or attempt.attempt_id in self._automatic_analysis_ids):
+            key = "workspace.capture_processing"
+        else:
+            key = "workspace.capture_ready" if len(self.buffer) else "workspace.capture_buffering"
+        monitor = self._automatic_monitor_overlay()
+        capture = self._t(key)
+        if monitor:
+            capture += f" · {monitor}"
+        return self._t("workspace.input_active"), f"{self._t('workspace.acquisition_running')}  |  {capture}"
 
     def _update_status(self) -> None:
         capture, buffer = self.capture.stats(), self.buffer.stats()
@@ -1527,11 +1628,9 @@ class MainWindow:
             )
         clock = time.strftime("%H:%M:%S")
         if self._system_paused:
-            camera = self._t("mode.paused")
             status = self._t("system.paused_status")
             warning = ""
         else:
-            camera = capture.source_description
             status = (
                 f"CAP {capture.capture_fps:5.1f} fps  ·  BUFFER {capture.encode_fps:5.1f} fps / {buffer.duration_seconds:4.1f} s"
                 f"  ·  RAM {buffer.memory_bytes / 1024 ** 2:,.0f} MB  ·  drops {capture.queue_drops}"
@@ -1540,10 +1639,20 @@ class MainWindow:
             warning = self._compact_capture_warning(capture) if (
                 self.config.display.show_capture_warnings and self._capture_quality_warning(capture)
             ) else ""
+        input_state, capture_state = self._capture_workspace_state()
+        camera = input_state
+        if capture.source_description and not self._compact_workspace:
+            camera += f" · {capture.source_description}"
+        competition_key = ("workspace.competition_inactive" if not self.config.competition.enabled else
+                           "workspace.competition_paused" if self._system_paused else "workspace.competition_active")
         for variable, value in ((self.camera_var, camera), (self.clock_var, clock),
+                                (self.capture_state_var, capture_state),
+                                (self.competition_state_var, self._t(competition_key)),
                                 (self.status_var, status), (self.camera_warning_var, warning)):
             if variable.get() != value:
                 variable.set(value)
+        if bool(warning) != bool(self.camera_warning_label.winfo_manager()):
+            self.camera_warning_label.grid() if warning else self.camera_warning_label.grid_remove()
         if not self._system_paused:
             if not self._busy_depth and time.perf_counter() >= self._message_until and self.message_var.get() != self.shuttle.status:
                 self.message_var.set(self.shuttle.status)
@@ -1780,7 +1889,7 @@ class MainWindow:
         paused_or_stopping = self._system_paused or self._system_pause_transition
         self.system_pause_button.configure(
             text=self._t("button.resume_system") if self._system_paused and not self._system_pause_transition else self._t("button.pause_system"),
-            style="Success.TButton" if self._system_paused and not self._system_pause_transition else "Warning.TButton",
+            style="Primary.TButton" if self._system_paused and not self._system_pause_transition else "Secondary.TButton",
         )
         self.system_pause_button.state(["disabled"] if self._system_pause_transition else ["!disabled"])
         state = ["disabled"] if paused_or_stopping or self._trial_expired else ["!disabled"]
@@ -1790,6 +1899,28 @@ class MainWindow:
         self._update_video_labels()
         self._update_status()
 
+    def _refresh_verdict_shortcuts(self) -> None:
+        verdict_width = 0
+        font = tkfont.Font(self.root, font=ttk.Style(self.root).lookup("JudgeValid.TButton", "font"))
+        for button, label, icon, action in (
+            (self.valid_button, "button.valid", "✓", "decision_valid"),
+            (self.foul_button, "button.foul", "×", "decision_foul"),
+            (self.review_button, "judge.defer_short", "↷", "decision_review"),
+        ):
+            shortcut = self._view_shortcut(action)
+            text = f"{icon}  {self._t(label)}"
+            if shortcut:
+                text += f"  [{shortcut}]"
+            button.configure(text=text)
+            if button is not self.review_button:
+                verdict_width = max(verdict_width, math.ceil(font.measure(text) / font.measure("0")) + 1)
+        for button in (self.valid_button, self.foul_button):
+            button.configure(width=verdict_width)
+
+    def _wrap_assist_feedback(self, width: int) -> None:
+        reserved = self.decision_status_label.winfo_reqwidth() + SPACE_M if self.decision_status_var.get() else 0
+        self.assist_advisory_label.configure(wraplength=max(1, width - reserved - SPACE_XS))
+
     def _fit_review_controls(self, _event: tk.Event | None = None) -> None:
         width = self.controls.winfo_width()
         if width <= 1 or not self.decision_frame.winfo_manager():
@@ -1797,7 +1928,7 @@ class MainWindow:
         together = width >= self.replay_controls.winfo_reqwidth() + self.decision_frame.winfo_reqwidth() + 8
         row = 0 if together else 1
         if int(self.decision_frame.grid_info()["row"]) != row:
-            self.decision_frame.grid_configure(row=row, column=2 if together else 0, columnspan=1 if together else 3)
+            self.decision_frame.grid_configure(row=row, column=2 if together else 0, columnspan=1 if together else 3, sticky="ne" if together else "w")
             self.assist_feedback.grid_configure(row=row + 1)
 
     def _update_judging_controls(self) -> None:
@@ -1808,7 +1939,7 @@ class MainWindow:
             and self.playback.mode is PlaybackMode.ATTEMPT
             and self.playback.attempt_id is not None
         )
-        active_attempt = self.attempts.get_attempt(self.playback.attempt_id) if enabled else None
+        active_attempt = self.attempts.get_attempt(self.playback.attempt_id or -1) if self.playback.mode is PlaybackMode.ATTEMPT else None
         active_decision = active_attempt.decision if active_attempt else AttemptDecision.NOT_DECIDED
 
         # Open, Export and Delete require an explicit recording selection.
@@ -1831,10 +1962,18 @@ class MainWindow:
                 and self._projection_cached[1].image is not None)
         )
         can_judge = enabled and self._judging_enabled() and self._projection_motion_offset is None
-        signature = (enabled, can_step, can_judge, active_decision, selected_attempt, export_allowed, has_temporary_recordings)
+        advisory = (
+            (active_attempt.automatic_advisory, active_attempt.automatic_advisory_confidence)
+            if active_attempt and self.config.display.show_takeoff_assist_badge else ("", 0.0)
+        )
+        signature = (enabled, can_step, can_judge, active_decision, selected_attempt, export_allowed,
+                     has_temporary_recordings, active_attempt.attempt_id if active_attempt else None, advisory,
+                     active_attempt.takeoff_candidate_index if active_attempt else None,
+                     active_attempt.takeoff_confidence if active_attempt else 0.0)
         if signature == self._judging_control_signature:
             return
         self._judging_control_signature = signature
+        self._show_review_feedback(active_attempt, *advisory)
 
         state = ["!disabled"] if enabled else ["disabled"]
         self.top_view_button.state(state)
@@ -1842,21 +1981,43 @@ class MainWindow:
             button.state(["!disabled"] if can_step else ["disabled"])
         verdict_state = ["!disabled"] if can_judge else ["disabled"]
         for button, decision in (
-            (self.not_decided_button, AttemptDecision.NOT_DECIDED),
             (self.valid_button, AttemptDecision.VALID),
             (self.foul_button, AttemptDecision.FOUL),
             (self.review_button, AttemptDecision.REVIEW),
         ):
             button.state([*verdict_state, "selected" if enabled and active_decision is decision else "!selected"])
 
-        for button, available, active_style in (
-            (self.open_attempt_button, selected_attempt, "Secondary.TButton"),
-            (self.export_button, export_allowed, "Secondary.TButton"),
-            (self.delete_button, selected_attempt, "Secondary.TButton"),
-            (self.clear_button, has_temporary_recordings, "Destructive.TButton"),
-        ):
+        for button, available in ((self.open_attempt_button, selected_attempt), (self.export_button, export_allowed)):
             button.state(["!disabled"] if available else ["disabled"])
-            button.configure(style=active_style if available else "Neutral.TButton")
+        self.recording_actions_menu.entryconfigure(0, state="normal" if selected_attempt else "disabled")
+        self.recording_actions_menu.entryconfigure(1, state="normal" if has_temporary_recordings else "disabled")
+
+    def _show_review_feedback(self, attempt: AttemptSession | None, advisory: str, score: float) -> None:
+        decision_text = self._decision_display(attempt.decision) if attempt else ""
+        decision_style = "ContextTitle.TLabel"
+        if attempt and attempt.decision in {AttemptDecision.VALID, AttemptDecision.FOUL}:
+            record = self.adjudication.get_for_attempt(attempt)
+            if record and record.verdict_source == "auto_detect":
+                decision_text = self._t("judge.auto_verdict", result=decision_text)
+            elif record and record.verdict_source == "manual":
+                decision_style = "OfficialValid.TLabel" if attempt.decision is AttemptDecision.VALID else "OfficialFoul.TLabel"
+        self.decision_status_label.configure(style=decision_style)
+        self.decision_status_var.set(decision_text)
+        if decision_text and not self.decision_status_label.winfo_manager():
+            self.decision_status_label.pack(side="left", padx=(0, SPACE_M))
+        elif not decision_text:
+            self.decision_status_label.pack_forget()
+
+        text = self._t(f"workspace.assist_{advisory}", score=f"{score:.0%}") if advisory else ""
+        if not text and attempt and self.config.display.show_takeoff_assist_badge and attempt.takeoff_candidate_index is not None:
+            text = self._t("workspace.assist_candidate", score=f"{attempt.takeoff_confidence:.0%}")
+        self.assist_advisory_var.set(text)
+        if text:
+            self._wrap_assist_feedback(self.assist_feedback.winfo_width())
+        if text and not self.assist_advisory_label.winfo_manager():
+            self.assist_advisory_label.pack(side="left")
+        elif not text:
+            self.assist_advisory_label.pack_forget()
 
     def toggle_system_pause(self) -> None:
         if self._system_pause_transition:
@@ -1904,12 +2065,22 @@ class MainWindow:
         target = stats.target_fps
         issues = []
         if target and stats.captured_frames > 20 and 0 < stats.capture_fps < target * .85:
-            issues.append(f"LOW FPS {stats.capture_fps:.0f}/{target:.0f}")
+            issues.append(self._t("workspace.fps_warning", current=stats.capture_fps, target=target))
         if stats.queue_drops:
-            issues.append(f"DROPS {stats.queue_drops}")
+            issues.append(self._t("workspace.drop_warning", drops=stats.queue_drops))
         if stats.last_error:
-            issues.append("CAMERA ERROR")
+            issues.append(self._t("workspace.camera_error"))
         return "! " + " | ".join(issues) if issues else ""
+
+    @staticmethod
+    def _attempt_frame_timestamp(attempt: AttemptSession, index: int) -> int:
+        if 0 <= index < len(attempt.capture_timestamps_ns):
+            return attempt.capture_timestamps_ns[index]
+        if 0 <= index < len(attempt.packets):
+            return attempt.packets[index].timestamp_ns
+        if index == attempt.freeze_frame_index:
+            return attempt.freeze_timestamp_ns
+        return attempt.start_timestamp_ns + int(index / max(1.0, attempt.fps) * 1e9)
 
     def _update_timeline(self) -> None:
         oldest, newest = self.buffer.oldest(), self.buffer.newest()
@@ -1918,14 +2089,15 @@ class MainWindow:
             if not attempt or attempt.frame_count <= 0: return
             playhead = self._displayed_timestamp_ns or (attempt.start_timestamp_ns + int(self.playback.attempt_frame_index / max(1.0, attempt.fps) * 1e9))
             markers = [m.timestamp_ns for m in attempt.markers]
-            predicted_frame_ns = None
-            if attempt.takeoff_candidate_index is not None:
-                predicted_frame_ns = attempt.start_timestamp_ns + int(attempt.takeoff_candidate_index / max(1.0, attempt.fps) * 1e9)
+            candidate = attempt.automatic_advisory_frame_index
+            if candidate is None:
+                candidate = attempt.takeoff_candidate_index
+            predicted_frame_ns = self._attempt_frame_timestamp(attempt, candidate) if candidate is not None else None
             model = TimelineModel(
                 start_ns=attempt.start_timestamp_ns,
                 end_ns=max(attempt.start_timestamp_ns + 1, attempt.end_timestamp_ns),
                 playhead_ns=playhead,
-                reference_ns=attempt.freeze_timestamp_ns,
+                reference_ns=predicted_frame_ns if predicted_frame_ns is not None else attempt.freeze_timestamp_ns,
                 freeze_ns=attempt.freeze_timestamp_ns,
                 markers_ns=tuple(markers),
                 available_start_ns=attempt.start_timestamp_ns,
@@ -1971,22 +2143,11 @@ class MainWindow:
         show_wizard = bool(c.wizard_button_visible and not self._operator_mode)
         show_roster = bool(c.enabled and not self._operator_mode)
         show_banner = bool(c.enabled and c.show_state_banner)
-        if show_wizard:
-            if not self.wizard_button.winfo_manager():
-                self.wizard_button.pack(side="left")
-        elif self.wizard_button.winfo_manager():
-            self.wizard_button.pack_forget()
-        if show_roster:
-            if not self.roster_button.winfo_manager():
-                self.roster_button.pack(side="left", padx=(8, 0))
-        elif self.roster_button.winfo_manager():
-            self.roster_button.pack_forget()
-        if show_banner:
-            if not self.competition_banner.winfo_manager():
-                self.competition_banner.pack(side="left", fill="x", expand=True, padx=(8 if show_wizard or show_roster else 0, 0))
-            self.competition_banner.configure(bg=self.palette["surface2"], fg=self.palette["text"])
-        elif self.competition_banner.winfo_manager():
-            self.competition_banner.pack_forget()
+        for widget, visible in (
+            (self.competition_banner, show_banner), (self.competition_context, show_banner),
+            (self.rotation_context, show_banner),
+        ):
+            widget.grid() if visible else widget.grid_remove()
         if show_wizard or show_roster or show_banner:
             if not self.competition_strip.winfo_manager():
                 self.competition_strip.pack(fill="x", before=self.content_pane, pady=(0, 6))
@@ -2002,27 +2163,9 @@ class MainWindow:
         if assignment:
             limit = self.competition.attempt_limit(assignment.group, assignment.competitor_number)
             self.current_try_var.set(self._t("competition.try", current=assignment.attempt_number, limit=limit))
-            count = self.competition.competitor_count(assignment.group)
-            phase_total = self.config.competition.final_attempts if assignment.phase == "final" else self.competition.qualification_limit(assignment.group, assignment.competitor_number)
-            phase_round = assignment.attempt_number - self.competition.qualification_limit(assignment.group, assignment.competitor_number) if assignment.phase == "final" else assignment.attempt_number
-            athlete_context = self.adjudication.athlete_for(assignment.group, assignment.competitor_number)
-            identity = " · ".join(value for value in (athlete_context.bib, athlete_context.name) if value) or str(assignment.competitor_number)
-            self.competition_banner_var.set(self._t(
-                "competition.banner",
-                name=self.config.competition.competition_name or "Long jump",
-                group=self._group_display(assignment.group), round=phase_round, total=phase_total,
-                athlete=identity, count=count, attempt=assignment.attempt_number,
-            ))
         else:
             self.current_try_var.set(self._t("competition.roster_disabled"))
-            self.competition_banner_var.set("")
-        if replay and replay.competitor_number:
-            current = self._t("judge.reviewing", athlete=self._attempt_roster_display(replay))
-            if display_assignment is not None:
-                next_athlete = self.adjudication.athlete_for(display_assignment.group, display_assignment.competitor_number)
-                name = " · ".join(value for value in (next_athlete.bib, next_athlete.name) if value) or str(display_assignment.competitor_number)
-                current += "  |  " + self._t("judge.next_attempt", athlete=name, attempt=display_assignment.attempt_number)
-            self.competition_banner_var.set(current)
+        self._update_competition_header(attempts, assignment, replay)
         if display_assignment:
             limit = self.competition.attempt_limit(display_assignment.group, display_assignment.competitor_number)
             self.board_target_var.set(
@@ -2038,6 +2181,77 @@ class MainWindow:
         if update_sidebar:
             self._refresh_announcer_helper(attempts, assignment)
             self._refresh_competition_board(attempts, assignment)
+
+    def _update_competition_header(
+        self, attempts: list[AttemptSession], assignment: RosterAssignment | None, replay: AttemptSession | None,
+    ) -> None:
+        reviewed = None
+        if replay and replay.competitor_group and replay.competitor_number > 0:
+            reviewed = RosterAssignment(replay.competitor_group, replay.competitor_number,
+                                        replay.competitor_attempt_number, replay.competition_phase)
+        featured = reviewed if replay else assignment
+        identity = self._t("roster.unassigned" if replay else "workspace.no_athlete")
+        context = []
+        if featured:
+            record = self.adjudication.get_for_attempt(replay) if replay else None
+            athlete = record.athlete if record else self.adjudication.athlete_for(featured.group, featured.competitor_number)
+            identity = athlete.name or self._t("workspace.athlete", number=athlete.bib or featured.competitor_number)
+            final = featured.phase == "final"
+            phase_round = featured.attempt_number
+            if final:
+                phase_round -= self.competition.qualification_limit(featured.group, featured.competitor_number)
+            group = self._group_display(featured.group)
+            context.append(group)
+            if athlete.category and athlete.category != group:
+                context.append(athlete.category)
+            if athlete.bib:
+                context.append(self._t("workspace.bib", bib=athlete.bib))
+            if featured.attempt_number > 0:
+                context.append(self._t("workspace.round", phase=self._t("board.final" if final else "board.qualification"),
+                                       round=max(1, phase_round), attempt=featured.attempt_number))
+        running = assignment
+        if replay and reviewed and not replay.rotation_completed and self._board_next_assignment:
+            # The stored competition cursor may already skip the pinned cell.
+            if (self.competition.current_group(), self.competition.current_competitor()) == (reviewed.group, reviewed.competitor_number):
+                running = reviewed
+        following = self._board_next_assignment if running == reviewed and reviewed else None
+        if following is None and running:
+            following = self.competition.following_assignment(attempts, running)
+        rotation = []
+        role = "workspace.jumping" if replay is None else "workspace.reviewing"
+        if replay and running and reviewed == running:
+            role = "workspace.reviewing_current"
+        current = running if replay and running != reviewed else None
+        for key, target in (("workspace.jumping", current), ("workspace.next", following)):
+            if target:
+                athlete = self.adjudication.athlete_for(target.group, target.competitor_number)
+                name = athlete.name or self._t("workspace.athlete", number=athlete.bib or target.competitor_number)
+                rotation.append(self._t("workspace.rotation", role=self._t(key), athlete=name, attempt=target.attempt_number))
+        self.competition_banner_var.set(identity)
+        self.competition_context_var.set("  ·  ".join((self._t(role), *context)))
+        self.rotation_context_var.set("   |   ".join(rotation))
+        show_banner = bool(self.competition_banner.winfo_manager())
+        show_setup = not self._operator_mode and (replay is None or not show_banner)
+        for widget, visible in (
+            (self.wizard_button, show_setup and self.config.competition.wizard_button_visible),
+            (self.roster_button, show_setup and self.config.competition.enabled),
+        ):
+            if bool(visible) != bool(widget.winfo_manager()):
+                widget.grid() if visible else widget.grid_remove()
+        inline = self._compact_workspace and not show_setup and bool(rotation)
+        layout = (inline, show_setup, show_banner)
+        if layout != self._competition_header_layout:
+            self._competition_header_layout = layout
+            self.competition_strip.columnconfigure(1, weight=2 if inline else 0)
+            self.competition_strip.columnconfigure(0, weight=3 if inline else 1)
+            if show_banner:
+                self.competition_context.grid_configure(columnspan=1 if show_setup else 3)
+            self.rotation_context.grid_configure(row=1 if inline else 2, column=1 if inline else 0,
+                                                 columnspan=2 if inline else 1, padx=(SPACE_M, 0) if inline else 0)
+        if rotation and self.competition_banner.winfo_manager():
+            self.rotation_context.grid()
+        else:
+            self.rotation_context.grid_remove()
 
     def _refresh_announcer_helper(
         self,
@@ -2202,8 +2416,6 @@ class MainWindow:
         self._displayed_timestamp_ns = 0
         self.timeline.detail_center_ns = None
         self._clear_assist_warning()
-        self.replay_canvas.clear_advisory()
-        self.live_canvas.clear_advisory()
         self._board_next_assignment = None
         if attempt.competitor_number > 0 and attempt.competitor_attempt_number > 0:
             assignment = RosterAssignment(attempt.competitor_group, attempt.competitor_number,
@@ -2327,7 +2539,27 @@ class MainWindow:
         }
         return self._t(mapping.get(decision, "status.not_decided"))
 
+    def _fit_workspace_tabs(self, width: int) -> None:
+        short = width < (510 if self.theme.tk_scaling > 1.4 else 330)
+        for tab, key, abbreviated in (
+            (self.board_tab, "board.title", "workspace.board_short"),
+            (self.performance_tab, "performance.title", "workspace.performance_short"),
+        ):
+            if str(tab) not in self.side_notebook.tabs():
+                continue
+            label = self._t(abbreviated if short else key).title()
+            if self.side_notebook.tab(tab, "text") != label:
+                self.side_notebook.tab(tab, text=label)
+
     def _workspace_tab_changed(self, _event: tk.Event) -> None:
+        if self.side_notebook.select() == str(self.projection_tab):
+            self.attempts_heading.pack_forget()
+            self.attempts_footer.pack_forget()
+        else:
+            if not self.attempts_heading.winfo_manager():
+                self.attempts_heading.pack(fill="x", before=self.side_notebook, pady=(0, SPACE_XS))
+            if not self.attempts_footer.winfo_manager():
+                self.attempts_footer.pack(side="bottom", fill="x", before=self.side_notebook, pady=(SPACE_XS, 0))
         self._refresh_projection_preview()
         if hasattr(self, "attempt_tree") and self.side_notebook.select() in {str(self.recordings_tab), str(self.board_tab)}:
             self._refresh_attempts(visible_only=True)
@@ -2364,14 +2596,11 @@ class MainWindow:
             start = attempt.media_start_wall_time_ns or int(attempt.created_wall_time * 1e9) - max(0, attempt.freeze_timestamp_ns - attempt.start_timestamp_ns)
             end = start + max(1, attempt.end_timestamp_ns - attempt.start_timestamp_ns)
             jump = None
-            index = attempt.takeoff_candidate_index
+            index = attempt.automatic_advisory_frame_index
             if index is None:
-                index = attempt.automatic_advisory_frame_index
+                index = attempt.takeoff_candidate_index
             if index is not None:
-                if 0 <= index < len(attempt.capture_timestamps_ns):
-                    jump_timestamp = attempt.capture_timestamps_ns[index]
-                else:
-                    jump_timestamp = attempt.start_timestamp_ns + int(index / max(1.0, attempt.fps) * 1e9)
+                jump_timestamp = self._attempt_frame_timestamp(attempt, index)
                 jump = start + max(0, min(end - start, jump_timestamp - attempt.start_timestamp_ns))
             segments.append((attempt.attempt_id, start, end, jump))
         self.timeline.set_attempts(tuple(segments), active_id)
@@ -3191,9 +3420,6 @@ class MainWindow:
         else:
             self.timeline.detail_center_ns = None
         self._clear_assist_warning()
-        self.replay_canvas.clear_advisory()
-        if self.live_canvas.winfo_exists():
-            self.live_canvas.clear_advisory()
         self._selected_action_attempt_id = None
         self._board_next_assignment = None; self.competition_board.clear_focus(); self._last_board_signature = None
         if returning_from_replay:
@@ -3460,6 +3686,8 @@ class MainWindow:
             self._cancel_projection_motion(restore_anchor=True)
             self.projection_progress.configure(value=0)
         self._projection_requested = key
+        if request_changed and self._projection_caption:
+            self._update_projection_status()
         scope = (attempt.attempt_id, self._projection_revision)
         if self._projection_cache_scope != scope or self._projection_frames is None:
             self._cancel_projection_worker()
@@ -3546,7 +3774,8 @@ class MainWindow:
             # Brief cache misses keep the existing frame and caption together.
             self._projection_loading_job = self.root.after(150, self._set_projection_loading, label)
         else:
-            self.projection_status.configure(text=label)
+            if not self._projection_caption:
+                self.projection_status.configure(text=label)
             self.projection_progress.place(relwidth=1, relheight=1)
 
     def _show_projection_preview(self, attempt: AttemptSession, preview: ProjectionPreview) -> None:
@@ -3555,33 +3784,40 @@ class MainWindow:
         if self.playback.mode is PlaybackMode.ATTEMPT and len(preview.motion) > 1 and self._projection_played != motion_key:
             self._projection_played = motion_key
             self._play_projection_motion(preview, 0)
-        self._update_projection_status(attempt, preview)
         self._draw_projection_preview()
+        self._update_projection_status()
         self._update_judging_controls()
 
-    def _update_projection_status(self, attempt: AttemptSession, preview: ProjectionPreview) -> None:
-        offset = self._projection_motion_offset
-        frame_index = preview.frame_index if offset is None else preview.motion[offset].frame_index
-        label = self._t("projection.preview_attempt", attempt=attempt.attempt_id,
-                        athlete=self._attempt_roster_display(attempt), frame=frame_index + 1)
-        if self.playback.mode is PlaybackMode.LIVE:
-            label = f"{self._t('projection.previous_capture')} · {label}"
-        details = self._decision_display(attempt.decision)
-        if attempt.automatic_advisory and attempt.automatic_advisory_frame_index == frame_index:
-            result = self._t("assist.automatic." + attempt.automatic_advisory)
-            record = self.adjudication.get_for_attempt(attempt)
-            if record and record.verdict_source == "auto_detect":
-                details = self._t("judge.auto_verdict", result=result)
+    def _update_projection_status(self) -> None:
+        if self._projection_caption is None:
+            return
+        attempt_id, frame_index, slowed, message_key = self._projection_caption
+        attempt = self.attempts.get_attempt(attempt_id)
+        if attempt is None:
+            return
+        linked = self.playback.mode is PlaybackMode.ATTEMPT and self.playback.attempt_id == attempt_id
+        if linked:
+            main_frame = self.playback.attempt_frame_index + 1
+            if main_frame == frame_index + 1:
+                relationship = self._t("workspace.projection_linked")
             else:
-                details += " · " + self._t("judge.auto_advice", result=result)
-        if offset is not None:
-            details += "\n" + self._t("projection.preview_slow_motion")
-        anchor = self._projection_index(attempt)
-        if frame_index != anchor:
-            details += "\n" + self._t("projection.preview_decisive_frame", frame=anchor + 1)
-        if preview.message_key:
-            details += "\n" + self._t(preview.message_key)
-        self.projection_status.configure(text=f"{label}\n{details}")
+                relationship = self._t("workspace.projection_updating", frame=main_frame)
+        else:
+            relationship = self._t("workspace.projection_independent", recording=attempt_id)
+        frame_text = self._t("workspace.projection_frame", frame=frame_index + 1)
+        if message_key:
+            details = self._t(message_key)
+        else:
+            anchor = self._projection_index(attempt)
+            seconds = (self._attempt_frame_timestamp(attempt, frame_index) - self._attempt_frame_timestamp(attempt, anchor)) / 1e9
+            details = f"{seconds:+.3f} s"
+            if slowed:
+                details += " · " + self._t("projection.preview_slow_motion")
+            if frame_index != anchor:
+                details += " · " + self._t("projection.preview_decisive_frame", frame=anchor + 1)
+        text = f"{frame_text}  ·  {relationship}\n{details}"
+        if self.projection_status.cget("text") != text:
+            self.projection_status.configure(text=text)
 
     def _check_projection_postroll(self) -> None:
         self._projection_postroll_job = None
@@ -3604,9 +3840,6 @@ class MainWindow:
         if self.playback.mode is PlaybackMode.ATTEMPT and self.playback.attempt_id == target_id:
             self.playback.attempt_frame_index = preview.motion[offset].frame_index
             self._paint_frozen_replay()
-        attempt = self.attempts.get_attempt(target_id)
-        if attempt:
-            self._update_projection_status(attempt, preview)
         self._draw_projection_preview()
         # Play at quarter speed using the source timestamps, including skipped
         # input frames. Bound gaps in case the recording has damaged timing.
@@ -3639,8 +3872,14 @@ class MainWindow:
             preview = cached[1]
             offset = self._projection_motion_offset
             self._projection_display_image = preview.image if offset is None else preview.motion[offset].image
+            frame_index = preview.frame_index if offset is None else preview.motion[offset].frame_index
+            caption = (cached[0][0], frame_index, offset is not None, preview.message_key)
+            if caption != self._projection_caption:
+                self._projection_caption = caption
+                self._update_projection_status()
         elif self._projection_requested is None:
             self._projection_display_image = None
+            self._projection_caption = None
         # A newer request may still be decoding. Keep the last painted frame
         # on screen until its replacement has arrived.
         image = self._projection_display_image
@@ -3749,11 +3988,6 @@ class MainWindow:
             0.0,
             0.0,
         )
-        advisory_labels = {
-            AdvisoryStatus.VALID.value: self._t("assist.automatic.valid"),
-            AdvisoryStatus.FOUL.value: self._t("assist.automatic.foul"),
-            AdvisoryStatus.REVIEW.value: self._t("assist.automatic.review"),
-        }
         advisory_status = attempt.automatic_advisory if attempt.automatic_advisory_frame_index == frame_index else ""
         self._top_view_window = TopViewProjectionWindow(
             self.root, self.palette, self.config.general.language, attempt_id, packets, target_timestamp_ns,
@@ -3767,7 +4001,6 @@ class MainWindow:
             start_fullscreen=True,
             auto_start=False,
             automatic_advisory_status=advisory_status,
-            automatic_advisory_label=advisory_labels.get(advisory_status, ""),
             automatic_advisory_confidence=(
                 attempt.automatic_advisory_confidence if advisory_status else None
             ),
@@ -3871,7 +4104,7 @@ class MainWindow:
     def mark_decision(self, decision: AttemptDecision, *, frame_timestamp_ns: int | None = None) -> bool:
         if not self._trial_action_allowed("judging", announce=False):
             self._show_message("Competition verdicts are disabled in the evaluation.", 6); return False
-        if self._system_paused:
+        if self._system_paused or self._system_pause_transition:
             self._show_message(self._t("system.paused_message"), 5); return False
         if not self._judging_enabled() or self._projection_motion_offset is not None:
             return False
@@ -4486,21 +4719,12 @@ class MainWindow:
             self._open_automatic_replay(attempt, advisory.frame_index)
         else:
             self._follow_takeoff_frame(attempt, advisory.frame_index)
-        symbols = {AdvisoryStatus.VALID: "✓", AdvisoryStatus.FOUL: "✕", AdvisoryStatus.REVIEW: "⚠"}
-        labels = {
-            AdvisoryStatus.VALID: self._t("assist.automatic.valid"),
-            AdvisoryStatus.FOUL: self._t("assist.automatic.foul"),
-            AdvisoryStatus.REVIEW: self._t("assist.automatic.review"),
-        }
-        colors = {AdvisoryStatus.VALID: self.palette["live"], AdvisoryStatus.FOUL: self.palette["danger"], AdvisoryStatus.REVIEW: self.palette["warning"]}
-        label_key = "judge.auto_verdict" if automatic_recorded else "judge.auto_advice"
-        label = f"{symbols[advisory.status]} {self._t(label_key, result=labels[advisory.status])}"
-        if advisory.confidence:
-            label += f" · {advisory.confidence:.0%}"
-        self.replay_canvas.set_advisory(label, colors[advisory.status], persistent_border=True, border_width=8)
-        if self.live_canvas.winfo_exists():
-            self.live_canvas.set_advisory(label, colors[advisory.status], persistent_border=True, border_width=8)
-        severity = NoticeSeverity.SUCCESS if advisory.status is AdvisoryStatus.VALID else NoticeSeverity.WARNING
+        result = self._t(f"assist.automatic.{advisory.status.value}")
+        label = self._t("judge.auto_verdict", result=result) if automatic_recorded else self._t(
+            f"workspace.assist_{advisory.status.value}", score=f"{advisory.confidence:.0%}",
+        )
+        severity = NoticeSeverity.WARNING if advisory.status is AdvisoryStatus.REVIEW else NoticeSeverity.INFO
+        self._update_judging_controls()
         reason = self._t(advisory.reason_key) if advisory.reason_key else advisory.reason
         if self._durability_blocked_attempt_id != attempt_id:
             self._show_message(f"{label} — {reason}", 10, severity)
@@ -4712,14 +4936,18 @@ class MainWindow:
         show_attempts = bool(self.var_show_attempts.get())
         attempts_visibility_changed = show_attempts != self._attempts_pane_added
         if show_attempts and not self._attempts_pane_added:
-            self.content_pane.add(self.attempts_panel, weight=1); self._attempts_pane_added = True
-            self.root.after_idle(self._set_attempts_sash)
-            self.root.after(180, self._set_attempts_sash)
+            self.content_pane.add(self.attempts_panel, weight=1)
+            self._attempts_pane_added = True
+            self._attempts_sash_pending = True
+            self.root.after_idle(self._ensure_attempts_room)
         elif not show_attempts and self._attempts_pane_added:
-            self.content_pane.forget(self.attempts_panel); self._attempts_pane_added = False
+            self.content_pane.forget(self.attempts_panel)
+            self._attempts_pane_added = False
+            self._attempts_sash_pending = False
         show_announcer = bool(self.config.competition.enabled and self.var_show_announcer.get())
         if show_announcer and not self.announcer_frame.winfo_manager():
-            self.announcer_frame.pack(side="bottom", fill="x", pady=(7, 0), before=self.attempts_footer)
+            before = self.attempts_footer if self.attempts_footer.winfo_manager() else self.side_notebook
+            self.announcer_frame.pack(side="bottom", fill="x", pady=(7, 0), before=before)
         elif not show_announcer and self.announcer_frame.winfo_manager():
             self.announcer_frame.pack_forget()
         show_timeline = bool(self.var_show_timeline.get())
@@ -4749,16 +4977,51 @@ class MainWindow:
             if self.side_notebook.select() == board_id:
                 self.side_notebook.select(self.recordings_tab)
             self.side_notebook.hide(self.board_tab)
+        self._fit_workspace_tabs(self.side_notebook.winfo_width())
         if attempts_visibility_changed:
             self._refresh_projection_preview()
         self._refresh_competitor_selector()
+
+    def _ensure_attempts_room(self) -> None:
+        if self._closing or not self._attempts_pane_added:
+            return
+        total = self.content_pane.winfo_width()
+        if total < 640:
+            return
+        try:
+            sash = self.content_pane.sashpos(0)
+            if (self._attempts_sash_pending or sash < max(360, self.decision_frame.winfo_reqwidth() + 16)
+                    or total - sash < 200):
+                self._set_attempts_sash()
+        except tk.TclError:
+            pass
 
     def _set_attempts_sash(self) -> None:
         try:
             # Keep enough judging workspace for the review canvas even when
             # the recordings footer contains its full action labels.
-            total = self.content_pane.winfo_width(); self.content_pane.sashpos(0, max(450, total - self.config.display.attempts_panel_width))
+            total = self.content_pane.winfo_width()
+            if total < 640 or not self._attempts_pane_added:
+                return
+            preferred = self.config.display.attempts_panel_width
+            if self.theme.tk_scaling > 1.4:
+                preferred = max(420, preferred)
+            self.content_pane.sashpos(0, total - min(preferred, int(total * .46)))
+            self._attempts_sash_pending = False
         except tk.TclError: pass
+
+    def _ensure_timeline_room(self, event: tk.Event) -> None:
+        if not self._timeline_pane_added or not self.media_pane.winfo_viewable():
+            return
+        if event.height < 150 + MIN_TIMELINE_HEIGHT:
+            return
+        try:
+            sash = self.media_pane.sashpos(0)
+            limit = event.height - MIN_TIMELINE_HEIGHT - SPACE_XS
+            if sash > limit:
+                self.media_pane.sashpos(0, limit)
+        except tk.TclError:
+            pass
 
     def _set_timeline_sash(self) -> None:
         if not self._timeline_pane_added: return
@@ -4767,18 +5030,19 @@ class MainWindow:
             # Startup builds the interface while the root is withdrawn. Sash
             # coordinates applied against that 1 px placeholder can maximize
             # the timeline when the real fullscreen geometry appears.
-            if not self.root.winfo_viewable() or total < self.VIDEO_USABLE_HEIGHT + MIN_TIMELINE_HEIGHT:
+            if not self.root.winfo_viewable() or total <= 1:
                 self.root.after(120, self._set_timeline_sash)
                 return
+            video_min = min(self.VIDEO_USABLE_HEIGHT, max(1, total - MIN_TIMELINE_HEIGHT - SPACE_XS))
             desired = min(
                 MAX_TIMELINE_HEIGHT,
                 max(MIN_TIMELINE_HEIGHT, self.config.display.timeline_height),
-                max(MIN_TIMELINE_HEIGHT, total - self.VIDEO_USABLE_HEIGHT),
+                max(MIN_TIMELINE_HEIGHT, total - video_min),
             )
             # The saved height is the timeline content height. Tk's sash
             # separates the panes and does not belong to the content.
             sash_offset = max(0, min(16, self.timeline_wrap.winfo_y() - self.media_pane.sashpos(0)))
-            sash = max(self.VIDEO_USABLE_HEIGHT, total - desired - sash_offset)
+            sash = max(video_min, total - desired - sash_offset)
             self.media_pane.sashpos(0, sash)
         except tk.TclError: pass
 
@@ -4804,7 +5068,8 @@ class MainWindow:
         else:
             self.replay_canvas.place(relx=0, rely=0, relwidth=1, relheight=1)
             if show_live:
-                self.live_canvas.place(relx=.735, rely=.035, relwidth=.245, relheight=.29); self.live_canvas.tk.call("raise", self.live_canvas._w)
+                self.live_canvas.place(relx=.775, rely=.025, relwidth=.21, relheight=.23)
+                self.live_canvas.tk.call("raise", self.live_canvas._w)
         self._update_auxiliary_views()
 
     def _menu_layout_changed(self) -> None: self.config.display.layout = self.var_layout.get(); self._apply_layout(); self._save_config_safely()
@@ -4915,10 +5180,8 @@ class MainWindow:
         self.prev_frame_button.configure(text=self._t("button.previous_frame"))
         self.next_frame_button.configure(text=self._t("button.next_frame"))
         self.top_view_button.configure(text=self._t("button.top_view"))
-        self.not_decided_button.configure(text=self._t("button.not_decided"))
-        self.valid_button.configure(text=self._t("button.valid"))
-        self.foul_button.configure(text=self._t("button.foul"))
-        self.review_button.configure(text=self._t("judge.defer_short"))
+        self._refresh_verdict_shortcuts()
+        self._judging_control_signature = None
         self.root.after_idle(self._fit_review_controls)
         self.wizard_button.configure(text=self._t("button.wizard"))
         self.roster_button.configure(text=self._t("menu.edit_roster"))
@@ -4930,8 +5193,9 @@ class MainWindow:
         self.attempts_title_label.configure(text=self._t("attempts.title"))
         self.open_attempt_button.configure(text=self._t("attempts.open"))
         self.export_button.configure(text=self._t("attempts.export"))
-        self.delete_button.configure(text=self._t("attempts.delete"))
-        self.clear_button.configure(text=self._t("attempts.clear"))
+        self.recording_actions.configure(text=self._t("workspace.more"))
+        self.recording_actions_menu.entryconfigure(0, label=self._t("attempts.delete"))
+        self.recording_actions_menu.entryconfigure(1, label=self._t("attempts.clear"))
         self.attempt_context_menu.entryconfigure(0, label=self._t("attempts.open"))
         self.attempt_context_menu.entryconfigure(1, label=self._t("attempts.edit"))
         self.attempt_context_menu.entryconfigure(2, label=self._t("attempts.export"))
@@ -4953,6 +5217,7 @@ class MainWindow:
             self.side_notebook.tab(self.board_tab, text=self._t("board.title").title())
             self.side_notebook.tab(self.performance_tab, text=self._t("performance.title").title())
             self.side_notebook.tab(self.projection_tab, text=self._t("judge.projection_tab"))
+            self._fit_workspace_tabs(self.side_notebook.winfo_width())
         except tk.TclError:
             pass
         self._build_menu()
@@ -5074,6 +5339,8 @@ class MainWindow:
         # Settings cannot resize the operator's timeline.
         if hotkeys_changed:
             self._install_hotkeys()
+            self._refresh_verdict_shortcuts()
+            self.root.after_idle(self._fit_review_controls)
         if shuttle_changed:
             self.shuttle.stop()
             self.shuttle = ShuttleHIDPoller(new_config.shuttle, self.action_queue)

@@ -19,16 +19,15 @@ def test_top_down_result_uses_calibrated_board_even_without_shoe_outline():
     assert projection._projection_image("overhead") is projection._board_result
 
 
-def test_projection_prefers_persisted_automatic_advisory_verdict():
+def test_projection_uses_neutral_persisted_takeoff_advisory():
     projection = TopViewProjectionWindow.__new__(TopViewProjectionWindow)
     projection.language = "en"
-    projection.palette = {"live": "#20b486", "danger": "#e45561", "warning": "#d6a72c"}
+    projection.palette = {"neutral_bg": "#303b4c"}
     projection.automatic_advisory_status = "foul"
-    projection.automatic_advisory_label = "LIKELY FOUL"
     projection.automatic_advisory_confidence = .87
 
-    assert projection._verdict_display("clear", .99) == ("LIKELY FOUL", "#e45561", .87)
-    assert projection._measurement_summary() == "LIKELY FOUL"
+    assert projection._verdict_display("clear", .99) == ("Takeoff Assist · Possible foul", "#303b4c", .87)
+    assert projection._measurement_summary() == "Takeoff Assist · Possible foul"
 
 
 def test_failed_shoe_detection_uses_neutral_unavailable_split_result():

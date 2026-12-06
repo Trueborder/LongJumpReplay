@@ -141,7 +141,7 @@ class CompetitionConfig:
     auto_return_delay_seconds: float = 1.5
     show_competitor_selector: bool = True
     show_competition_board: bool = True
-    show_state_banner: bool = False
+    show_state_banner: bool = True
     next_athlete_overlay: bool = False
 
     # Final round. Qualification ranking is external to this camera tool, so

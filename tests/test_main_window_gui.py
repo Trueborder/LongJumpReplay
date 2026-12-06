@@ -5,27 +5,30 @@ from tkinter import ttk
 
 from src.camera_devices import CameraDevice
 from src.config import MIN_TIMELINE_HEIGHT, AppConfig, load_config, save_config
+from src.i18n import Translator
 from src.main_window import MainWindow
 from src.playback import PlaybackMode
 
 
 def test_capture_warning_is_compact_for_the_status_row():
     app = object.__new__(MainWindow)
+    app.translator = Translator("en")
     app.config = SimpleNamespace(camera=SimpleNamespace(fps=120))
     stats = SimpleNamespace(captured_frames=100, capture_fps=80.2, queue_drops=3, last_error="", target_fps=120)
 
-    assert app._compact_capture_warning(stats) == "! LOW FPS 80/120 | DROPS 3"
+    assert app._compact_capture_warning(stats) == "! Low FPS: 80/120 | Dropped frames: 3"
 
 
 def test_file_playback_warning_uses_file_rate_even_with_higher_camera_setting():
     app = object.__new__(MainWindow)
+    app.translator = Translator("en")
     app.config = SimpleNamespace(camera=SimpleNamespace(fps=120, source_type="file"))
     stats = SimpleNamespace(captured_frames=100, capture_fps=25.1, queue_drops=0, last_error="", target_fps=25)
 
     assert app._capture_quality_warning(stats) == ""
     assert app._compact_capture_warning(stats) == ""
     stats.capture_fps = 18.0
-    assert app._compact_capture_warning(stats) == "! LOW FPS 18/25"
+    assert app._compact_capture_warning(stats) == "! Low FPS: 18/25"
 
 
 def test_takeoff_failure_notice_is_visible_only_for_the_active_frozen_attempt():

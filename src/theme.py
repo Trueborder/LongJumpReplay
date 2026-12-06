@@ -14,6 +14,14 @@ from collections.abc import Callable
 # typography and character-sized controls at roughly 100 / 130 of that size.
 COMPACT_UI_RATIO = 100.0 / 130.0
 MIN_COMPACT_TK_SCALING = 1.0
+FONT_METADATA = ("Segoe UI", 11)
+FONT_CONTEXT = ("Segoe UI Semibold", 11)
+FONT_ATHLETE = ("Segoe UI Semibold", 21)
+FONT_TIMECODE = ("Consolas", 10)
+VIDEO_STATUS_BACKGROUND = "#121923"
+VIDEO_STATUS_TEXT = "#e7eef7"
+VIDEO_STATUS_LIVE = "#65d9ad"
+SPACE_XS, SPACE_S, SPACE_M = 4, 8, 12
 
 
 def apply_compact_ui_scaling(root: tk.Misc) -> float:
@@ -46,6 +54,7 @@ DARK = {
     "button_disabled_bg": "#111722", "button_disabled_border": "#263143", "button_disabled_text": "#66758a",
     "primary_pressed": "#386fc9", "success_hover": "#50dda9", "success_pressed": "#259970",
     "danger_hover": "#ff8290", "danger_pressed": "#c94a59", "warning_hover": "#ffd16f", "warning_pressed": "#c7922f",
+    "verdict_ink": "#091018",
     "neutral_bg": "#303b4c", "neutral_hover": "#3b4960", "neutral_pressed": "#252f3e",
 }
 LIGHT = {
@@ -60,6 +69,7 @@ LIGHT = {
     "button_disabled_bg": "#edf1f6", "button_disabled_border": "#d2dae5", "button_disabled_text": "#8b97a8",
     "primary_pressed": "#174998", "success_hover": "#0a9668", "success_pressed": "#076344",
     "danger_hover": "#d94356", "danger_pressed": "#922334", "warning_hover": "#c77a08", "warning_pressed": "#895100",
+    "verdict_ink": "#ffffff",
     "neutral_bg": "#e1e7ef", "neutral_hover": "#d3dce8", "neutral_pressed": "#c2cedd",
 }
 
@@ -434,7 +444,7 @@ class ThemeManager:
         border: str,
         hover_border: str,
         foreground: str,
-        padding: tuple[int, int],
+        padding: tuple[int | str, int | str],
         font: tuple,
         selected: str,
         selected_border: str | None = None,
@@ -449,8 +459,8 @@ class ThemeManager:
             style_name,
             background=[("disabled", p["button_disabled_bg"]), ("pressed", pressed), ("selected", selected), ("active", hover)],
             bordercolor=[
-                ("disabled", p["button_disabled_border"]), ("selected", selected_border or p["text"]),
-                ("focus", p["accent"]), ("active", hover_border),
+                ("disabled", p["button_disabled_border"]), ("focus", p["accent"]),
+                ("selected", selected_border or p["text"]), ("active", hover_border),
             ],
             foreground=[("disabled", p["button_disabled_text"])],
             relief=[("pressed", "sunken"), ("selected", "sunken")],
@@ -463,7 +473,9 @@ class ThemeManager:
         important_font = ("Segoe UI Semibold", 10)
         standard_padding = (8, 3)
         compact_padding = (6, 2)
-        judge_padding = (6, 3)
+        # ttk accepts a Tk distance. Points retain a useful hit area with
+        # the application's existing per-monitor density setting.
+        judge_padding = (SPACE_S, "14p")
 
         roles = {
             "secondary": dict(normal=p["button_bg"], hover=p["button_hover"], pressed=p["button_pressed"], border=p["button_border"], hover_border=p["button_border_hover"], foreground=p["text"], padding=standard_padding, font=regular_font, selected=p["selection"]),
@@ -476,9 +488,9 @@ class ThemeManager:
             "icon": dict(normal=p["button_bg"], hover=p["button_hover"], pressed=p["button_pressed"], border=p["button_border"], hover_border=p["button_border_hover"], foreground=p["text"], padding=(7, 4), font=regular_font, selected=p["selection"]),
             "destructive": dict(normal=p["danger"], hover=p["danger_hover"], pressed=p["danger_pressed"], border=p["danger"], hover_border=p["danger_hover"], foreground="#ffffff", padding=standard_padding, font=strong_font, selected=p["danger_pressed"]),
             "judge_pending": dict(normal=p["neutral_bg"], hover=p["neutral_hover"], pressed=p["neutral_pressed"], border=p["button_border"], hover_border=p["button_border_hover"], foreground="#ffffff", padding=judge_padding, font=important_font, selected=p["neutral_pressed"], selected_border="#ffffff"),
-            "judge_valid": dict(normal=p["live"], hover=p["success_hover"], pressed=p["success_pressed"], border=p["live"], hover_border=p["success_hover"], foreground="#ffffff", padding=judge_padding, font=important_font, selected=p["success_pressed"], selected_border="#ffffff"),
-            "judge_foul": dict(normal=p["danger"], hover=p["danger_hover"], pressed=p["danger_pressed"], border=p["danger"], hover_border=p["danger_hover"], foreground="#ffffff", padding=judge_padding, font=important_font, selected=p["danger_pressed"], selected_border="#ffffff"),
-            "judge_review": dict(normal=p["warning"], hover=p["warning_hover"], pressed=p["warning_pressed"], border=p["warning"], hover_border=p["warning_hover"], foreground="#111820", padding=judge_padding, font=important_font, selected=p["warning_pressed"], selected_border="#111820"),
+            "judge_valid": dict(normal=p["live"], hover=p["success_hover"], pressed=p["success_pressed"], border=p["live"], hover_border=p["success_hover"], foreground=p["verdict_ink"], padding=judge_padding, font=important_font, selected=p["success_pressed"], selected_border=p["verdict_ink"]),
+            "judge_foul": dict(normal=p["danger"], hover=p["danger_hover"], pressed=p["danger_pressed"], border=p["danger"], hover_border=p["danger_hover"], foreground=p["verdict_ink"], padding=judge_padding, font=important_font, selected=p["danger_pressed"], selected_border=p["verdict_ink"]),
+            "judge_review": dict(normal=p["review_soft"], hover=p["neutral_hover"], pressed=p["neutral_pressed"], border=p["border"], hover_border=p["warning"], foreground=p["text"], padding=judge_padding, font=important_font, selected=p["neutral_pressed"]),
         }
         assignments = {
             "TButton": "secondary",
@@ -571,9 +583,16 @@ class ThemeManager:
         style.configure("Brand.TLabel", background=p["surface"], foreground=p["text"], font=("Segoe UI Semibold", 15))
         style.configure("BrandSub.TLabel", background=p["surface"], foreground=p["muted"], font=("Segoe UI", 8))
         self._configure_buttons(style, p)
+        for role in ("JudgeValid", "JudgeFoul", "JudgeReview"):
+            style.configure(f"Compact.{role}.TButton", padding=(SPACE_S, "7p"))
         style.configure("TMenubutton", background=p["button_bg"], foreground=p["text"], padding=(12, 5), borderwidth=1, relief="flat", arrowcolor=p["muted"], font=("Segoe UI", 10))
         style.map("TMenubutton", background=[("disabled", p["button_disabled_bg"]), ("pressed", p["button_pressed"]), ("focus", p["button_hover"]), ("active", p["button_hover"])], foreground=[("disabled", p["button_disabled_text"]), ("active", p["text"]), ("pressed", p["text"])], bordercolor=[("focus", p["accent"]), ("active", p["button_border_hover"])], arrowcolor=[("disabled", p["button_disabled_text"]), ("active", p["text"])])
-        style.configure("ContextTitle.TLabel", background=p["surface2"], foreground=p["muted"], font=("Segoe UI Semibold", 9))
+        style.configure("Athlete.TLabel", background=p["surface2"], foreground=p["text"], font=FONT_ATHLETE)
+        style.configure("Compact.Athlete.TLabel", font=("Segoe UI Semibold", 16))
+        style.configure("OfficialValid.TLabel", background=p["valid_soft"], foreground=p["live"], font=FONT_CONTEXT)
+        style.configure("OfficialFoul.TLabel", background=p["foul_soft"], foreground=p["danger"], font=FONT_CONTEXT)
+        style.configure("Assist.TLabel", background=p["surface2"], foreground=p["text"], padding=(SPACE_XS, 0), font=FONT_METADATA)
+        style.configure("ContextTitle.TLabel", background=p["surface2"], foreground=p["muted"], font=FONT_CONTEXT)
         style.configure("ContextValue.TLabel", background=p["surface2"], foreground=p["text"], font=("Segoe UI Semibold", 10))
         style.configure("Title.TLabel", background=p["bg"], foreground=p["text"], font=("Segoe UI Semibold", 14))
         style.configure("PanelTitle.TLabel", background=p["surface"], foreground=p["text"], font=("Segoe UI Semibold", 10))
@@ -581,7 +600,8 @@ class ThemeManager:
         style.configure("Muted.TLabel", background=p["surface"], foreground=p["muted"])
         style.configure("Warning.TLabel", background=p["surface"], foreground=p["warning"])
         style.configure("HeaderMuted.TLabel", background=p["bg"], foreground=p["muted"])
-        style.configure("Status.TLabel", background=p["surface2"], foreground=p["muted"], font=("Segoe UI", 9))
+        style.configure("Status.TLabel", background=p["surface2"], foreground=p["muted"], font=FONT_METADATA)
+        style.configure("Compact.Status.TLabel", font=("Segoe UI", 9))
         style.configure("StatusWarning.TLabel", background=p["surface2"], foreground=p["warning"], font=("Segoe UI Semibold", 9))
         style.configure("TimelineHint.TLabel", background=p["surface"], foreground=p["muted"], font=("Segoe UI", 9), padding=(4, 1))
         style.configure(
@@ -599,6 +619,13 @@ class ThemeManager:
         style.configure("Treeview.Heading", background=p["surface2"], foreground=p["muted"], font=("Segoe UI Semibold", 9), relief="flat")
         style.map("Treeview", background=[("selected", p["selection"])], foreground=[("selected", p["text"])])
         style.configure("TPanedwindow", background=p["border"], sashwidth=5)
+        style.configure("Workspace.TNotebook", background=p["surface"], borderwidth=0)
+        style.configure("Workspace.TNotebook.Tab", padding=(SPACE_S, SPACE_XS), font=FONT_METADATA)
+        style.map("Workspace.TNotebook.Tab",
+                  background=[("selected", p["selection"]), ("active", p["button_hover"])],
+                  foreground=[("selected", p["text"]), ("active", p["text"])])
+        style.configure("Projection.Horizontal.TProgressbar", thickness=4, borderwidth=0,
+                        background=p["accent"], troughcolor=p["surface2"])
         style.configure("TNotebook", background=p["bg"])
         style.configure("TNotebook.Tab", padding=(7, 3), background=p["surface2"], foreground=p["muted"], font=("Segoe UI", 10))
         style.map("TNotebook.Tab", background=[("selected", p["surface"])], foreground=[("selected", p["text"])])

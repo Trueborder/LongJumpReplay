@@ -8,6 +8,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageTk
 
+from .theme import FONT_CONTEXT, SPACE_XS, SPACE_S, VIDEO_STATUS_BACKGROUND, VIDEO_STATUS_LIVE, VIDEO_STATUS_TEXT
 from .i18n import tr
 from .language_catalog import normalize_language
 from .theme import bind_resize_only
@@ -48,9 +49,6 @@ class VideoCanvas(tk.Canvas):
         self._status_text = tr(self.language, "overlay.waiting_video")
         self._status_color = palette["muted"]
         self._secondary_text = ""
-        self._advisory_text = ""
-        self._advisory_color = palette["warning"]
-        self._advisory_flash_job: str | None = None
         self.guide_enabled = guide_enabled
         self.guide_x_ratio = guide_x_ratio
         self.guide_y_ratio = guide_y_ratio
@@ -103,8 +101,6 @@ class VideoCanvas(tk.Canvas):
         self._status_label = self.create_text(0, 0)
         self._help_label = self.create_text(0, 0, state="hidden")
         self._secondary_label = self.create_text(0, 0, state="hidden")
-        self._advisory_box = self.create_rectangle(0, 0, 0, 0, state="hidden")
-        self._advisory_label = self.create_text(0, 0, state="hidden")
 
     def set_language(self, language: str) -> None:
         previous_waiting = tr(self.language, "overlay.waiting_video")
@@ -115,8 +111,7 @@ class VideoCanvas(tk.Canvas):
 
     def apply_palette(self, palette: dict[str, str]) -> None:
         self.palette = palette
-        border_colour = self._advisory_color if self._advisory_text else palette["border"]
-        self.configure(background=palette["video"], highlightbackground=border_colour)
+        self.configure(background=palette["video"], highlightbackground=palette["border"])
         self.request_render()
 
     def set_frame(self, frame_bgr: np.ndarray | None) -> None:
@@ -131,49 +126,6 @@ class VideoCanvas(tk.Canvas):
         self._status_color = status_color
         self._secondary_text = secondary
         self.request_render()
-
-    def set_advisory(
-        self,
-        text: str,
-        color: str,
-        *,
-        flash_ms: int = 1500,
-        persistent_border: bool = False,
-        border_width: int = 4,
-    ) -> None:
-        """Show an advisory badge and an optionally persistent result border."""
-        self._advisory_text = str(text)
-        self._advisory_color = str(color)
-        if self._advisory_flash_job:
-            try:
-                self.after_cancel(self._advisory_flash_job)
-            except tk.TclError:
-                pass
-            self._advisory_flash_job = None
-        self.configure(
-            highlightthickness=max(1, min(16, int(border_width))),
-            highlightbackground=self._advisory_color,
-        )
-        if not persistent_border:
-            self._advisory_flash_job = self.after(max(100, int(flash_ms)), self._end_advisory_flash)
-        self.request_render()
-
-    def clear_advisory(self) -> None:
-        self._advisory_text = ""
-        if self._advisory_flash_job:
-            try:
-                self.after_cancel(self._advisory_flash_job)
-            except tk.TclError:
-                pass
-        self._end_advisory_flash()
-        self.request_render()
-
-    def _end_advisory_flash(self) -> None:
-        self._advisory_flash_job = None
-        try:
-            self.configure(highlightthickness=1, highlightbackground=self.palette["border"])
-        except tk.TclError:
-            pass
 
     def set_guide_enabled(self, enabled: bool) -> None:
         self.guide_enabled = enabled
@@ -355,37 +307,22 @@ class VideoCanvas(tk.Canvas):
             self.itemconfigure(self._roi_label, state="normal", anchor="nw", text=tr(self.language, "overlay.takeoff_roi"), fill=self.palette["warning"], font=("Segoe UI Semibold", 8))
 
     def _draw_overlay(self, w: int, h: int) -> None:
-        pad = 8 if self.compact else 10
-        font_size = 8 if self.compact else 9
-        # Keep the status badge on the left, but size it to its content instead
-        # of stretching it across the video and hiding calibrated geometry.
-        available_width = max(24, w - 2 * pad)
-        status_width = min(available_width, max(80, int(22 + len(self._status_text) * font_size * .62)))
-        if self.compact:
-            status_width = min(status_width, 260)
-        self.coords(self._status_box, pad, pad, pad + status_width, pad + (24 if self.compact else 28))
-        self.itemconfigure(self._status_box, fill=self.palette["surface"], outline=self.palette["border"])
-        self.coords(self._status_label, pad + 9, pad + (12 if self.compact else 14))
-        self.itemconfigure(self._status_label, anchor="w", text=self._status_text, fill=self._status_color, font=("Segoe UI Semibold", font_size))
+        pad = SPACE_XS if self.compact else SPACE_S
+        self.coords(self._status_label, pad + SPACE_S, pad + SPACE_XS)
+        self.itemconfigure(
+            self._status_label, anchor="nw", text=self._status_text,
+            fill=VIDEO_STATUS_LIVE if self._status_color == self.palette["live"] else VIDEO_STATUS_TEXT,
+            font=FONT_CONTEXT,
+        )
+        _, _, right, bottom = self.bbox(self._status_label)
+        self.coords(self._status_box, pad, pad, min(w - pad, right + SPACE_S), bottom + SPACE_XS)
+        self.itemconfigure(self._status_box, fill=VIDEO_STATUS_BACKGROUND, outline="")
         if self.calibration_mode and not self.compact:
             self.coords(self._help_label, 12, h - 12)
             self.itemconfigure(self._help_label, state="normal", anchor="sw", text=tr(self.language, "overlay.calibration_help"), fill=self.palette["warning"], font=("Segoe UI", 8))
         elif self._secondary_text and not self.compact:
             self.coords(self._secondary_label, w - 10, h - 9)
             self.itemconfigure(self._secondary_label, state="normal", anchor="se", text=self._secondary_text, fill=self.palette["muted"], font=("Segoe UI", 8))
-        if self._advisory_text and not self.compact:
-            width = min(330, max(155, 18 + len(self._advisory_text) * 7))
-            advisory_left = pad
-            advisory_top = pad + 34
-            if advisory_top + 32 > h - pad:
-                advisory_top = max(pad, h - pad - 32)
-            advisory_right = min(w - pad, advisory_left + width)
-            self.coords(self._advisory_box, advisory_left, advisory_top, advisory_right, advisory_top + 32)
-            self.itemconfigure(self._advisory_box, state="normal", fill=self.palette["surface"], outline=self._advisory_color, width=2)
-            self.coords(self._advisory_label, advisory_left + 10, advisory_top + 16)
-            self.itemconfigure(self._advisory_label, state="normal", anchor="w", text=self._advisory_text, fill=self._advisory_color, font=("Segoe UI Semibold", 10))
-            self.tag_raise(self._advisory_box)
-            self.tag_raise(self._advisory_label)
 
         # Keep the calibrated board/foul geometry visible when it crosses the
         # compact status bar. The status label remains above these lines, but

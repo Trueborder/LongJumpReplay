@@ -7,6 +7,7 @@ from datetime import datetime
 from functools import lru_cache
 
 from .models import TimelineModel
+from .theme import FONT_TIMECODE
 from .i18n import tr
 from .language_catalog import normalize_language
 from .theme import bind_resize_only
@@ -21,7 +22,7 @@ def choose_tick_step(duration_seconds: float, width: int, min_pixels: int = 84) 
 
 
 def format_relative(seconds: float, detailed: bool = False) -> str:
-    sign = "−" if seconds < 0 else "+"
+    sign = "−" if seconds <= -.0005 else "+"
     value = abs(seconds)
     if detailed or value < 10:
         return f"{sign}{value:0.3f}s"
@@ -36,12 +37,12 @@ def format_wall_time_ns(wall_time_ns: int) -> str:
     return datetime.fromtimestamp(wall_time_ns / 1_000_000_000).astimezone().strftime("%H:%M:%S.%f")[:-3]
 
 
-def format_timeline_span(seconds: float) -> str:
+def format_timeline_span(seconds: float, language: str = "en") -> str:
     if seconds >= 3600:
-        return f"{seconds / 3600:.1f} h view"
+        return tr(language, "timeline.span", duration=f"{seconds / 3600:.1f} h")
     if seconds >= 60:
-        return f"{seconds / 60:.1f} min view"
-    return f"{seconds:.1f} s view"
+        return tr(language, "timeline.span", duration=f"{seconds / 60:.1f} min")
+    return tr(language, "timeline.span", duration=f"{seconds:.1f} s")
 
 
 def centered_window(playhead_ns: int, duration_seconds: float) -> tuple[int, int]:
@@ -145,7 +146,7 @@ class ProfessionalTimeline(tk.Canvas):
         self._items["background"] = self.create_rectangle(0, 0, 1, 1, fill=p["surface"], outline="")
         self._items["mode"] = self.create_text(self.SIDE_PAD, 10, anchor="w", text=tr(self.language, "timeline.title"), fill=p["muted"], font=("Segoe UI Semibold", 9))
         self._items["timecode"] = self.create_text(1, 11, anchor="center", text="+0.000s", fill=p["text"], font=("Consolas", 10, "bold"))
-        self._items["zoom"] = self.create_text(1, 9, anchor="e", text=format_timeline_span(self.detail_seconds), fill=p["muted"], font=("Segoe UI", 8))
+        self._items["zoom"] = self.create_text(1, 9, anchor="e", text=format_timeline_span(self.detail_seconds, self.language), fill=p["muted"], font=("Segoe UI", 8))
         self._items["zoom_track"] = self.create_line(1, 27, 2, 27, fill=p["border"], width=4)
         self._items["zoom_thumb"] = self.create_oval(1, 22, 2, 32, fill=p["accent"], outline=p["accent"])
 
@@ -189,7 +190,7 @@ class ProfessionalTimeline(tk.Canvas):
         self._items["playhead_cap"] = self.create_polygon(0, self.HEADER_H, 0, self.HEADER_H, 0, self.HEADER_H + 7, fill=p["playhead"], outline="")
 
         self._major_lines = [self.create_line(0, 0, 0, 0, fill=p["tick"], state="hidden") for _ in range(self.MAX_MAJOR_TICKS)]
-        self._major_labels = [self.create_text(0, 0, anchor="n", text="", fill=p["muted"], font=("Consolas", 7), state="hidden") for _ in range(self.MAX_MAJOR_TICKS)]
+        self._major_labels = [self.create_text(0, 0, anchor="n", text="", fill=p["muted"], font=FONT_TIMECODE, state="hidden") for _ in range(self.MAX_MAJOR_TICKS)]
         self._minor_lines = [self.create_line(0, 0, 0, 0, fill=p["border"], state="hidden") for _ in range(self.MAX_MINOR_TICKS)]
         self._marker_lines = [self.create_line(0, 0, 0, 0, fill=p["accent_hover"], dash=(2, 2), state="hidden") for _ in range(self.MAX_MARKERS)]
         self._overview_ticks = [self.create_line(0, 0, 0, 0, fill=p["tick"], state="hidden") for _ in range(self.MAX_OVERVIEW_TICKS)]
@@ -210,6 +211,7 @@ class ProfessionalTimeline(tk.Canvas):
     def set_language(self, language: str) -> None:
         self.language = normalize_language(language)
         self._attempt_strip_key = None
+        self._layout_key = None
         self.itemconfigure(self._items["freeze_label"], text=tr(self.language, "timeline.freeze"))
         for key, label_key in (("recorded", "timeline.recorded"), ("assist", "timeline.assist_scan"), ("prediction", "timeline.prediction")):
             self.itemconfigure(self._items[f"legend_{key}_label"], text=tr(self.language, label_key))
@@ -358,7 +360,7 @@ class ProfessionalTimeline(tk.Canvas):
             self.coords(self._items["mode"], x0, 10)
             self.coords(self._items["timecode"], cx, 11)
             self.coords(self._items["zoom"], x1, 9)
-            self._set_item_options(self._items["zoom"], text=format_timeline_span(self.detail_seconds))
+            self._set_item_options(self._items["zoom"], text=format_timeline_span(self.detail_seconds, self.language))
             zoom_left, zoom_right = self._zoom_track_bounds(w)
             thumb_x = self._zoom_x(zoom_left, zoom_right)
             self.coords(self._items["zoom_track"], zoom_left, 27, zoom_right, 27)
@@ -374,6 +376,7 @@ class ProfessionalTimeline(tk.Canvas):
 
         model = self.model
         if model is None or model.end_ns <= model.start_ns:
+            self._show_analysis_legend(False, False)
             self._set_item_options(self._items["mode"], text=tr(self.language, "timeline.title"))
             self._set_item_options(self._items["timecode"], text=tr(self.language, "timeline.waiting"))
             self._hide_pools()
@@ -388,7 +391,9 @@ class ProfessionalTimeline(tk.Canvas):
         mode_text = tr(self.language, "timeline.live_buffer") if model.is_live else (tr(self.language, "timeline.attempt_review") if model.freeze_ns is not None else tr(self.language, "timeline.buffer_review"))
         self._set_item_options(self._items["mode"], text=mode_text)
         wall = model.wall_start_ns + max(0, playhead - model.start_ns) if model.wall_start_ns else 0
-        self._set_item_options(self._items["timecode"], text=format_wall_time_ns(wall) if wall else format_relative(rel, True))
+        self._set_item_options(self._items["timecode"], text=(
+            format_wall_time_ns(wall) if wall and model.freeze_ns is None else format_relative(rel, True)
+        ))
 
         # Available media is painted once as a broad band; unavailable space is dimmed.
         available_start = model.available_start_ns if model.available_start_ns is not None else model.start_ns
@@ -402,9 +407,21 @@ class ProfessionalTimeline(tk.Canvas):
         self.coords(self._items["unavailable_left"], x0 + 1, self.DETAIL_TOP + 1, max(x0 + 1, ax0c), self.DETAIL_BOTTOM - 1)
         self.coords(self._items["unavailable_right"], min(x1 - 1, ax1c), self.DETAIL_TOP + 1, x1 - 1, self.DETAIL_BOTTOM - 1)
 
+        self._show_analysis_legend(model.assist_start_ns is not None, model.predicted_frame_ns is not None)
         self._render_detail_ticks(model, detail_start, detail_end, x0, x1)
         self._render_attempt_segments(model, detail_start, detail_end, x0, x1)
+        self._render_assist(model, detail_start, detail_end, x0, x1)
+        self._render_prediction(model, detail_start, detail_end, x0, x1)
+        self._render_markers(model, detail_start, detail_end, x0, x1)
+        self.tag_raise(self._items["fixed_playhead"])
+        self.tag_raise(self._items["playhead_cap"])
 
+
+    def _show_analysis_legend(self, scan: bool, prediction: bool) -> None:
+        for key, available in (("assist", scan), ("prediction", prediction)):
+            state = "normal" if available else "hidden"
+            for kind in ("swatch", "label"):
+                self._set_item_options(self._items[f"legend_{key}_{kind}"], state=state)
 
     def _render_detail_ticks(self, model: TimelineModel, start_ns: int, end_ns: int, x0: float, x1: float) -> None:
         duration = (end_ns - start_ns) / 1e9
@@ -423,12 +440,12 @@ class ProfessionalTimeline(tk.Canvas):
             if x0 - 2 <= x <= x1 + 2:
                 line = self._major_lines[major_i]
                 label = self._major_labels[major_i]
-                self.coords(line, x, self.DETAIL_TOP + 1, x, self.DETAIL_TOP + 14)
-                self.coords(label, x, self.DETAIL_TOP + 16)
+                self.coords(line, x, self.DETAIL_TOP + 1, x, self.DETAIL_TOP + 7)
+                self.coords(label, x, self.DETAIL_TOP + 7)
                 self._set_item_options(line, state="normal")
                 if x0 + 31 <= x <= x1 - 31:
                     wall = model.wall_start_ns + max(0, ts - model.start_ns) if model.wall_start_ns else 0
-                    self._set_item_options(label, state="normal", text=format_wall_time_ns(wall) if wall else format_relative(t, duration <= 4.0))
+                    self._set_item_options(label, state="normal", text=format_wall_time_ns(wall) if wall and model.freeze_ns is None else format_relative(t, duration <= 4.0))
                 else:
                     self._set_item_options(label, state="hidden")
                 major_i += 1
@@ -495,37 +512,21 @@ class ProfessionalTimeline(tk.Canvas):
             return
         left = self._time_to_x(visible_start, start_ns, end_ns, x0, x1)
         right = self._time_to_x(visible_end, start_ns, end_ns, x0, x1)
-        self.coords(self._items["assist_band"], left, self.DETAIL_TOP + 29, right, self.DETAIL_BOTTOM - 9)
+        self.coords(self._items["assist_band"], left, self.DETAIL_TOP + 27, max(left + 1, right), self.DETAIL_TOP + 31)
+        self.tag_raise(self._items["assist_band"])
         self._set_item_options(self._items["assist_band"], state="normal")
 
     def _render_prediction(self, model: TimelineModel, start_ns: int, end_ns: int, x0: float, x1: float) -> None:
         timestamp = model.predicted_frame_ns
-        names = ("confidence_band", "prediction_line", "prediction_diamond", "prediction_label")
+        diamond = self._items["prediction_diamond"]
         if timestamp is None or not start_ns <= timestamp <= end_ns:
-            for name in names:
-                self._set_item_options(self._items[name], state="hidden")
+            self._set_item_options(diamond, state="hidden")
             return
         x = self._time_to_x(timestamp, start_ns, end_ns, x0, x1)
-        zone_start = max(start_ns, timestamp - 100_000_000)
-        zone_end = min(end_ns, timestamp + 100_000_000)
-        left = self._time_to_x(zone_start, start_ns, end_ns, x0, x1)
-        right = self._time_to_x(zone_end, start_ns, end_ns, x0, x1)
-        if right - left < 8:
-            left, right = x - 4, x + 4
-        confidence = max(0.0, min(1.0, model.prediction_confidence))
-        stipple = "gray25" if confidence < .34 else ("gray50" if confidence < .67 else "gray75")
-        self.coords(self._items["confidence_band"], left, self.DETAIL_TOP + 25, right, self.DETAIL_BOTTOM - 5)
-        self._set_item_options(self._items["confidence_band"], stipple=stipple, state="normal")
-        self.coords(self._items["prediction_line"], x, self.DETAIL_TOP + 20, x, self.DETAIL_BOTTOM - 3)
-        self.coords(
-            self._items["prediction_diamond"],
-            x, self.DETAIL_TOP + 20, x + 5, self.DETAIL_TOP + 25,
-            x, self.DETAIL_TOP + 30, x - 5, self.DETAIL_TOP + 25,
-        )
-        self.coords(self._items["prediction_label"], x, self.DETAIL_TOP + 42)
-        self._set_item_options(self._items["prediction_label"], text=f"{tr(self.language, 'timeline.prediction')} {confidence:.0%}", state="normal")
-        for name in ("prediction_line", "prediction_diamond"):
-            self._set_item_options(self._items[name], state="normal")
+        y = self.DETAIL_TOP + 25
+        self.coords(diamond, x, y - 4, x + 5, y, x, y + 4, x - 5, y)
+        self._set_item_options(diamond, state="normal")
+        self.tag_raise(diamond)
 
     def _render_freeze(self, model: TimelineModel, start_ns: int, end_ns: int, x0: float, x1: float) -> None:
         if model.freeze_ns is None or not (start_ns <= model.freeze_ns <= end_ns):
@@ -625,8 +626,6 @@ class ProfessionalTimeline(tk.Canvas):
         for band, mark in self._attempt_cards[len(visible):]:
             self.itemconfigure(band, state="hidden")
             self.itemconfigure(mark, state="hidden")
-        self.tag_raise(self._items["fixed_playhead"])
-        self.tag_raise(self._items["playhead_cap"])
 
     def _set_item_options(self, item: int, **options) -> None:
         previous = self._rendered_options.setdefault(item, {})
