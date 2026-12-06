@@ -773,6 +773,7 @@ class MainWindow:
             min_detail_seconds=self.config.timeline.min_detail_seconds,
             max_detail_seconds=self.config.timeline.max_detail_seconds,
             on_zoom_commit=self._commit_timeline_zoom,
+            on_open_attempt=self._open_attempt_from_timeline,
             language=self.config.general.language,
         )
         self.timeline.grid(row=0, column=0, sticky="nsew")
@@ -1326,6 +1327,8 @@ class MainWindow:
                 if not self._last_attempts_refresh or self.attempt_tree.get_children() or self.attempts.attempts():
                     if self._attempts_pane_added or not self.config.performance.pause_hidden_panels:
                         self._refresh_attempts(visible_only=True)
+                    elif timeline_visible:
+                        self._refresh_timeline_attempts(self.attempts.attempts())
                     self._refresh_current_try(update_sidebar=False)
                 self._last_attempts_refresh = now
         self._telemetry.record_ui_tick(time.perf_counter() - tick_started)
@@ -2330,6 +2333,8 @@ class MainWindow:
     def _refresh_attempts(self, *, visible_only: bool = False) -> None:
         attempts = self.attempts.attempts()
         pause_hidden = self.config.performance.pause_hidden_panels
+        if self._timeline_pane_added or not pause_hidden:
+            self._refresh_timeline_attempts(attempts)
         visible_tab = self.side_notebook.select() if self._attempts_pane_added else ""
         show_recordings = visible_tab == str(self.recordings_tab)
         if not visible_only or not pause_hidden or show_recordings:
@@ -2347,6 +2352,10 @@ class MainWindow:
                 self._refresh_announcer_helper(attempts, assignment)
             if not visible_only or not pause_hidden or show_board:
                 self._refresh_competition_board(attempts, assignment)
+
+    def _refresh_timeline_attempts(self, attempts: list[AttemptSession]) -> None:
+        active_id = self.playback.attempt_id if self.playback.mode is PlaybackMode.ATTEMPT else None
+        self.timeline.set_attempts(tuple((a.attempt_id, a.decision) for a in attempts if a.frame_count > 0), active_id)
 
     def _refresh_recording_rows(self, attempts: list[AttemptSession], *, include_thumbnails: bool) -> None:
         review_count = sum(a.decision is AttemptDecision.REVIEW for a in attempts)
@@ -2651,6 +2660,7 @@ class MainWindow:
                 message = self._t("assist.automatic.camera_moved") if payload == "camera_moved" else str(payload)
                 self._show_message(f"⚠ {message}", 12, NoticeSeverity.WARNING)
             elif event == "attempts_cleared":
+                self._last_attempts_refresh = 0
                 self._end_busy(); self._show_message(f"Cleared {int(payload)} temporary recording(s) and the live buffer.", 5)
                 self._refresh_projection_preview()
             elif event == "recording_thumbnail_ready":
@@ -3224,8 +3234,13 @@ class MainWindow:
         self.playback.seek_timestamp(timestamp_ns)
         self._refresh_projection_preview()
 
+    def _open_attempt_from_timeline(self, attempt_id: int) -> None:
+        if self._system_paused or not self._trial_action_allowed("replay"):
+            return
+        self._open_attempt_from_board(attempt_id)
+
     def _commit_timeline_zoom(self, seconds: float) -> None:
-        value = max(60.0, min(3600.0, float(seconds)))
+        value = max(self.config.timeline.min_detail_seconds, min(self.config.timeline.max_detail_seconds, float(seconds)))
         if abs(self.config.timeline.detail_window_seconds - value) < .001:
             return
         self.config.timeline.detail_window_seconds = value
@@ -4696,6 +4711,7 @@ class MainWindow:
         show_timeline = bool(self.var_show_timeline.get())
         if show_timeline and not self._timeline_pane_added:
             self.media_pane.add(self.timeline_wrap, weight=1); self._timeline_pane_added = True
+            self._refresh_timeline_attempts(self.attempts.attempts())
             self.root.after_idle(self._set_timeline_sash)
             self.root.after(180, self._set_timeline_sash)
         elif not show_timeline and self._timeline_pane_added:

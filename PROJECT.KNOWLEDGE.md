@@ -1200,7 +1200,7 @@ Do not regress these properties:
 - hidden or suspended timeline does no expensive work;
 - dragging and overview seeking remain responsive;
 - window move/resize suspends expensive rendering and resumes with the latest frame.
-- the taller layered ruler retains a fixed shaded focus band, strong centre playhead, distinct Freeze marker, availability band, and full-media overview without creating canvas items during updates;
+- the detail ruler retains a fixed centre playhead, Freeze and evidence markers, and an overview of the active clip. The capture strip below it lists the available recordings and opens them through the shared replay selection path. Its canvas items are pooled up to the visible capacity and kept out of frame-by-frame updates;
 - interaction guidance is a dedicated layout row below the canvas, so it cannot be clipped by the ruler height or paned-window sash.
 
 When changing timeline code, run both logic and GUI tests plus `tools/benchmark_timeline.py`.

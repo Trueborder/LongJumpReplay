@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import math
-import time
 import tkinter as tk
 from collections.abc import Callable
 from datetime import datetime
+from functools import lru_cache
 
-from .models import TimelineModel
+from .models import AttemptDecision, TimelineModel
 from .i18n import tr
 from .language_catalog import normalize_language
 from .theme import bind_resize_only
@@ -29,6 +29,7 @@ def format_relative(seconds: float, detailed: bool = False) -> str:
     return f"{sign}{int(minutes):02d}:{sec:04.1f}"
 
 
+@lru_cache(maxsize=256)
 def format_wall_time_ns(wall_time_ns: int) -> str:
     if not wall_time_ns:
         return "--:--:--.---"
@@ -59,9 +60,12 @@ class ProfessionalTimeline(tk.Canvas):
 
     HEADER_H = 35
     DETAIL_TOP = 38
-    DETAIL_BOTTOM = 104
-    OVERVIEW_TOP = 113
-    OVERVIEW_BOTTOM = 136
+    DETAIL_BOTTOM = 85
+    OVERVIEW_TOP = 90
+    OVERVIEW_BOTTOM = 105
+    ATTEMPTS_TOP = 111
+    ATTEMPTS_BOTTOM = 138
+    ATTEMPT_WIDTH = 62
     SIDE_PAD = 16
     MAX_MAJOR_TICKS = 36
     MAX_MINOR_TICKS = 180
@@ -78,6 +82,7 @@ class ProfessionalTimeline(tk.Canvas):
         max_detail_seconds: float = 3600.0,
         on_zoom_commit: Callable[[float], None] | None = None,
         language: str = "en",
+        on_open_attempt: Callable[[int], None] | None = None,
         **kwargs,
     ) -> None:
         super().__init__(
@@ -93,6 +98,7 @@ class ProfessionalTimeline(tk.Canvas):
         self.language = normalize_language(language)
         self.on_seek = on_seek
         self.on_zoom_commit = on_zoom_commit
+        self.on_open_attempt = on_open_attempt
         self.model: TimelineModel | None = None
         self.detail_seconds = detail_window_seconds
         self.min_detail_seconds = min_detail_seconds
@@ -104,7 +110,6 @@ class ProfessionalTimeline(tk.Canvas):
         self._render_suspended = False
         self._dirty_while_suspended = False
         self._last_size = (0, 0)
-        self._last_render_perf = 0.0
         self._drag_region: str | None = None
         self._drag_start_x = 0
         self._drag_start_playhead_ns = 0
@@ -114,6 +119,20 @@ class ProfessionalTimeline(tk.Canvas):
         self._zoom_commit_job: str | None = None
         self._return_animation_job: str | None = None
         self._animated_playhead_ns: int | None = None
+        self._layout_key = None
+        self._overview_axis_key = None
+        self._rendered_options: dict[int, dict] = {}
+        self._visible_counts: dict[int, int] = {}
+        self._attempts: tuple[tuple[int, AttemptDecision], ...] = ()
+        self._active_attempt_id: int | None = None
+        self._active_attempt_index: int | None = None
+        self._reveal_active_attempt = False
+        self._attempt_offset = 0
+        self._attempt_strip_key = None
+        self._attempt_cards: list[tuple[int, int]] = []
+        self._attempt_drag = False
+        self._attempt_press_x = 0
+        self._attempt_press_offset = 0
 
         self._create_item_pool()
         bind_resize_only(self, self._on_configure)
@@ -183,9 +202,24 @@ class ProfessionalTimeline(tk.Canvas):
         self._minor_lines = [self.create_line(0, 0, 0, 0, fill=p["border"], state="hidden") for _ in range(self.MAX_MINOR_TICKS)]
         self._marker_lines = [self.create_line(0, 0, 0, 0, fill=p["accent_hover"], dash=(2, 2), state="hidden") for _ in range(self.MAX_MARKERS)]
         self._overview_ticks = [self.create_line(0, 0, 0, 0, fill=p["tick"], state="hidden") for _ in range(self.MAX_OVERVIEW_TICKS)]
+        for key in ("attempts_label", "attempts_left", "attempts_right"):
+            self._items[key] = self.create_text(0, 0, font=("Segoe UI Semibold", 9), state="hidden")
+
+    def set_attempts(self, attempts: tuple[tuple[int, AttemptDecision], ...], active_id: int | None) -> None:
+        if self._attempts == attempts and self._active_attempt_id == active_id:
+            return
+        _, _, capacity = self._attempt_strip_bounds()
+        if active_id is None and len(attempts) > len(self._attempts) and self._attempt_offset + capacity >= len(self._attempts):
+            self._attempt_offset = len(attempts)
+        self._reveal_active_attempt |= self._active_attempt_id != active_id
+        self._active_attempt_id = active_id
+        self._attempts = attempts
+        self._active_attempt_index = next((i for i, (attempt_id, _) in enumerate(attempts) if attempt_id == active_id), None)
+        self.request_render()
 
     def set_language(self, language: str) -> None:
         self.language = normalize_language(language)
+        self._attempt_strip_key = None
         self.itemconfigure(self._items["freeze_label"], text=tr(self.language, "timeline.freeze"))
         for key, label_key in (("recorded", "timeline.recorded"), ("assist", "timeline.assist_scan"), ("prediction", "timeline.prediction")):
             self.itemconfigure(self._items[f"legend_{key}_label"], text=tr(self.language, label_key))
@@ -193,6 +227,8 @@ class ProfessionalTimeline(tk.Canvas):
 
     def apply_palette(self, palette: dict[str, str]) -> None:
         self.palette = palette
+        self._attempt_strip_key = None
+        self._rendered_options.clear()
         self.configure(background=palette["surface"], highlightbackground=palette["border"])
         self._apply_item_colours()
         self.request_render(force=True)
@@ -247,6 +283,8 @@ class ProfessionalTimeline(tk.Canvas):
         if model == self.model:
             return
         self.model = model
+        if model is not None and not model.is_live:
+            self._animated_playhead_ns = None
         self.request_render()
 
     def set_render_suspended(self, suspended: bool) -> None:
@@ -311,6 +349,8 @@ class ProfessionalTimeline(tk.Canvas):
     def _on_configure(self, event) -> None:
         size = (event.width, event.height)
         if size != self._last_size:
+            if size[0] != self._last_size[0]:
+                self._reveal_active_attempt = True
             self._last_size = size
             self.request_render(force=True)
 
@@ -319,35 +359,36 @@ class ProfessionalTimeline(tk.Canvas):
         if self._render_suspended:
             self._dirty_while_suspended = True
             return
-        self._last_render_perf = time.perf_counter()
         w = max(240, self.winfo_width())
-        h = max(150, self.winfo_height())
+        h = self.winfo_height()
         x0, x1 = self.SIDE_PAD, w - self.SIDE_PAD
         cx = w / 2
-        p = self.palette
+        layout_key = (w, h, self.detail_seconds)
+        if self._layout_key != layout_key:
+            self._layout_key = layout_key
+            self.coords(self._items["background"], 0, 0, w, h)
+            self.coords(self._items["mode"], x0, 10)
+            self.coords(self._items["timecode"], cx, 11)
+            self.coords(self._items["zoom"], x1, 9)
+            self._set_item_options(self._items["zoom"], text=format_timeline_span(self.detail_seconds))
+            zoom_left, zoom_right = self._zoom_track_bounds(w)
+            thumb_x = self._zoom_x(zoom_left, zoom_right)
+            self.coords(self._items["zoom_track"], zoom_left, 27, zoom_right, 27)
+            self.coords(self._items["zoom_thumb"], thumb_x - 5, 22, thumb_x + 5, 32)
+            self.coords(self._items["detail_bg"], x0, self.DETAIL_TOP, x1, self.DETAIL_BOTTOM)
+            self.coords(self._items["overview_bg"], x0, self.OVERVIEW_TOP, x1, self.OVERVIEW_BOTTOM)
+            self.coords(self._items["focus_band"], cx - 22, self.DETAIL_TOP + 1, cx + 22, self.DETAIL_BOTTOM - 1)
+            self.coords(self._items["fixed_playhead"], cx, self.HEADER_H, cx, self.OVERVIEW_TOP - 2)
+            self.coords(self._items["playhead_cap"], cx - 6, self.HEADER_H, cx + 6, self.HEADER_H, cx, self.HEADER_H + 7)
+            self.tag_raise(self._items["fixed_playhead"])
+            self.tag_raise(self._items["playhead_cap"])
 
-        self.coords(self._items["background"], 0, 0, w, h)
-        self.coords(self._items["mode"], x0, 10)
-        self.coords(self._items["timecode"], cx, 11)
-        self.coords(self._items["zoom"], x1, 9)
-        zoom_left, zoom_right = self._zoom_track_bounds(w)
-        self.coords(self._items["zoom_track"], zoom_left, 27, zoom_right, 27)
-        self.coords(self._items["zoom_thumb"], self._zoom_x(zoom_left, zoom_right) - 5, 22, self._zoom_x(zoom_left, zoom_right) + 5, 32)
-        self.coords(self._items["detail_bg"], x0, self.DETAIL_TOP, x1, self.DETAIL_BOTTOM)
-        self.coords(self._items["overview_bg"], x0, self.OVERVIEW_TOP, x1, self.OVERVIEW_BOTTOM)
-        self.coords(self._items["focus_band"], cx - 22, self.DETAIL_TOP + 1, cx + 22, self.DETAIL_BOTTOM - 1)
-        self.coords(self._items["fixed_playhead"], cx, self.HEADER_H, cx, self.OVERVIEW_TOP - 2)
-        self.coords(self._items["playhead_cap"], cx - 6, self.HEADER_H, cx + 6, self.HEADER_H, cx, self.HEADER_H + 7)
-        self.tag_raise(self._items["fixed_playhead"])
-        self.tag_raise(self._items["playhead_cap"])
+        self._render_attempt_strip(w)
 
         model = self.model
         if model is None or model.end_ns <= model.start_ns:
-            self.itemconfigure(self._items["mode"], text=tr(self.language, "timeline.title"))
-            self.itemconfigure(self._items["timecode"], text=tr(self.language, "timeline.waiting"))
-            self.itemconfigure(self._items["zoom"], text=format_timeline_span(self.detail_seconds))
-            self.coords(self._items["detail_available"], x0 + 1, self.DETAIL_TOP + 25, x0 + 1, self.DETAIL_BOTTOM - 5)
-            self.coords(self._items["overview_available"], x0 + 1, self.OVERVIEW_TOP + 3, x0 + 1, self.OVERVIEW_BOTTOM - 3)
+            self._set_item_options(self._items["mode"], text=tr(self.language, "timeline.title"))
+            self._set_item_options(self._items["timecode"], text=tr(self.language, "timeline.waiting"))
             self._hide_pools()
             return
 
@@ -355,10 +396,9 @@ class ProfessionalTimeline(tk.Canvas):
         detail_start, detail_end = centered_window(playhead, self.detail_seconds)
         rel = (playhead - model.reference_ns) / 1e9
         mode_text = tr(self.language, "timeline.live_buffer") if model.is_live else (tr(self.language, "timeline.attempt_review") if model.freeze_ns is not None else tr(self.language, "timeline.buffer_review"))
-        self.itemconfigure(self._items["mode"], text=mode_text)
+        self._set_item_options(self._items["mode"], text=mode_text)
         wall = model.wall_start_ns + max(0, playhead - model.start_ns) if model.wall_start_ns else 0
-        self.itemconfigure(self._items["timecode"], text=format_wall_time_ns(wall) if wall else format_relative(rel, True))
-        self.itemconfigure(self._items["zoom"], text=format_timeline_span(self.detail_seconds))
+        self._set_item_options(self._items["timecode"], text=format_wall_time_ns(wall) if wall else format_relative(rel, True))
 
         # Available media is painted once as a broad band; unavailable space is dimmed.
         available_start = model.available_start_ns if model.available_start_ns is not None else model.start_ns
@@ -366,6 +406,9 @@ class ProfessionalTimeline(tk.Canvas):
         ax0 = self._time_to_x(available_start, detail_start, detail_end, x0, x1)
         ax1 = self._time_to_x(available_end, detail_start, detail_end, x0, x1)
         ax0c, ax1c = max(x0, min(x1, ax0)), max(x0, min(x1, ax1))
+        for name in ("detail_available", "unavailable_left", "unavailable_right",
+                     "overview_available", "overview_viewport", "overview_playhead"):
+            self._set_item_options(self._items[name], state="normal")
         self.coords(self._items["detail_available"], ax0c, self.DETAIL_TOP + 25, ax1c, self.DETAIL_BOTTOM - 5)
         self.coords(self._items["unavailable_left"], x0 + 1, self.DETAIL_TOP + 1, max(x0 + 1, ax0c), self.DETAIL_BOTTOM - 1)
         self.coords(self._items["unavailable_right"], min(x1 - 1, ax1c), self.DETAIL_TOP + 1, x1 - 1, self.DETAIL_BOTTOM - 1)
@@ -377,9 +420,6 @@ class ProfessionalTimeline(tk.Canvas):
         self._render_prediction(model, detail_start, detail_end, x0, x1)
         self._render_freeze(model, detail_start, detail_end, x0, x1)
         self._render_overview(model, detail_start, detail_end, x0, x1)
-
-        self.tag_raise(self._items["fixed_playhead"])
-        self.tag_raise(self._items["playhead_cap"])
 
     def _render_detail_ticks(self, model: TimelineModel, start_ns: int, end_ns: int, x0: float, x1: float) -> None:
         duration = (end_ns - start_ns) / 1e9
@@ -400,12 +440,12 @@ class ProfessionalTimeline(tk.Canvas):
                 label = self._major_labels[major_i]
                 self.coords(line, x, self.DETAIL_TOP + 1, x, self.DETAIL_TOP + 14)
                 self.coords(label, x, self.DETAIL_TOP + 16)
-                self.itemconfigure(line, state="normal")
+                self._set_item_options(line, state="normal")
                 if x0 + 31 <= x <= x1 - 31:
                     wall = model.wall_start_ns + max(0, ts - model.start_ns) if model.wall_start_ns else 0
-                    self.itemconfigure(label, state="normal", text=format_wall_time_ns(wall) if wall else format_relative(t, duration <= 4.0))
+                    self._set_item_options(label, state="normal", text=format_wall_time_ns(wall) if wall else format_relative(t, duration <= 4.0))
                 else:
-                    self.itemconfigure(label, state="hidden")
+                    self._set_item_options(label, state="hidden")
                 major_i += 1
             for i in range(1, minor_count):
                 mt = t + step * i / minor_count
@@ -416,7 +456,7 @@ class ProfessionalTimeline(tk.Canvas):
                 if x0 <= mx <= x1:
                     item = self._minor_lines[minor_i]
                     self.coords(item, mx, self.DETAIL_BOTTOM - 8, mx, self.DETAIL_BOTTOM - 2)
-                    self.itemconfigure(item, state="normal")
+                    self._set_item_options(item, state="normal")
                     minor_i += 1
             t += step
         self._hide_from(self._major_lines, major_i)
@@ -430,7 +470,7 @@ class ProfessionalTimeline(tk.Canvas):
                 x = self._time_to_x(marker, start_ns, end_ns, x0, x1)
                 item = self._marker_lines[count]
                 self.coords(item, x, self.DETAIL_TOP + 10, x, self.DETAIL_BOTTOM - 2)
-                self.itemconfigure(item, state="normal")
+                self._set_item_options(item, state="normal")
                 count += 1
         self._hide_from(self._marker_lines, count)
 
@@ -443,16 +483,16 @@ class ProfessionalTimeline(tk.Canvas):
             ("record_end", available_end, "sw"),
         ):
             if not start_ns <= timestamp <= end_ns:
-                self.itemconfigure(self._items[f"{name}_line"], state="hidden")
-                self.itemconfigure(self._items[f"{name}_label"], state="hidden")
+                self._set_item_options(self._items[f"{name}_line"], state="hidden")
+                self._set_item_options(self._items[f"{name}_label"], state="hidden")
                 continue
             x = self._time_to_x(timestamp, start_ns, end_ns, x0, x1)
             wall = model.wall_start_ns + max(0, timestamp - model.start_ns) if model.wall_start_ns else 0
             text = format_wall_time_ns(wall) if wall else format_relative((timestamp - model.reference_ns) / 1e9, True)
             self.coords(self._items[f"{name}_line"], x, self.DETAIL_TOP + 23, x, self.DETAIL_BOTTOM - 3)
             self.coords(self._items[f"{name}_label"], x - 3 if anchor == "se" else x + 3, self.DETAIL_BOTTOM - 7)
-            self.itemconfigure(self._items[f"{name}_label"], text=text, anchor=anchor, state="normal")
-            self.itemconfigure(self._items[f"{name}_line"], state="normal")
+            self._set_item_options(self._items[f"{name}_label"], text=text, anchor=anchor, state="normal")
+            self._set_item_options(self._items[f"{name}_line"], state="normal")
             visible.append((name, x))
         if len(visible) == 2 and abs(visible[1][1] - visible[0][1]) < 150:
             # Short clips remain readable at the one-minute minimum by using two label rows.
@@ -461,24 +501,24 @@ class ProfessionalTimeline(tk.Canvas):
 
     def _render_assist(self, model: TimelineModel, start_ns: int, end_ns: int, x0: float, x1: float) -> None:
         if model.assist_start_ns is None or model.assist_end_ns is None:
-            self.itemconfigure(self._items["assist_band"], state="hidden")
+            self._set_item_options(self._items["assist_band"], state="hidden")
             return
         visible_start = max(start_ns, model.assist_start_ns)
         visible_end = min(end_ns, model.assist_end_ns)
         if visible_start > visible_end:
-            self.itemconfigure(self._items["assist_band"], state="hidden")
+            self._set_item_options(self._items["assist_band"], state="hidden")
             return
         left = self._time_to_x(visible_start, start_ns, end_ns, x0, x1)
         right = self._time_to_x(visible_end, start_ns, end_ns, x0, x1)
         self.coords(self._items["assist_band"], left, self.DETAIL_TOP + 29, right, self.DETAIL_BOTTOM - 9)
-        self.itemconfigure(self._items["assist_band"], state="normal")
+        self._set_item_options(self._items["assist_band"], state="normal")
 
     def _render_prediction(self, model: TimelineModel, start_ns: int, end_ns: int, x0: float, x1: float) -> None:
         timestamp = model.predicted_frame_ns
         names = ("confidence_band", "prediction_line", "prediction_diamond", "prediction_label")
         if timestamp is None or not start_ns <= timestamp <= end_ns:
             for name in names:
-                self.itemconfigure(self._items[name], state="hidden")
+                self._set_item_options(self._items[name], state="hidden")
             return
         x = self._time_to_x(timestamp, start_ns, end_ns, x0, x1)
         zone_start = max(start_ns, timestamp - 100_000_000)
@@ -490,7 +530,7 @@ class ProfessionalTimeline(tk.Canvas):
         confidence = max(0.0, min(1.0, model.prediction_confidence))
         stipple = "gray25" if confidence < .34 else ("gray50" if confidence < .67 else "gray75")
         self.coords(self._items["confidence_band"], left, self.DETAIL_TOP + 25, right, self.DETAIL_BOTTOM - 5)
-        self.itemconfigure(self._items["confidence_band"], stipple=stipple, state="normal")
+        self._set_item_options(self._items["confidence_band"], stipple=stipple, state="normal")
         self.coords(self._items["prediction_line"], x, self.DETAIL_TOP + 20, x, self.DETAIL_BOTTOM - 3)
         self.coords(
             self._items["prediction_diamond"],
@@ -498,20 +538,20 @@ class ProfessionalTimeline(tk.Canvas):
             x, self.DETAIL_TOP + 30, x - 5, self.DETAIL_TOP + 25,
         )
         self.coords(self._items["prediction_label"], x, self.DETAIL_TOP + 42)
-        self.itemconfigure(self._items["prediction_label"], text=f"{tr(self.language, 'timeline.prediction')} {confidence:.0%}", state="normal")
+        self._set_item_options(self._items["prediction_label"], text=f"{tr(self.language, 'timeline.prediction')} {confidence:.0%}", state="normal")
         for name in ("prediction_line", "prediction_diamond"):
-            self.itemconfigure(self._items[name], state="normal")
+            self._set_item_options(self._items[name], state="normal")
 
     def _render_freeze(self, model: TimelineModel, start_ns: int, end_ns: int, x0: float, x1: float) -> None:
         if model.freeze_ns is None or not (start_ns <= model.freeze_ns <= end_ns):
-            self.itemconfigure(self._items["freeze_line"], state="hidden")
-            self.itemconfigure(self._items["freeze_label"], state="hidden")
+            self._set_item_options(self._items["freeze_line"], state="hidden")
+            self._set_item_options(self._items["freeze_label"], state="hidden")
             return
         x = self._time_to_x(model.freeze_ns, start_ns, end_ns, x0, x1)
         self.coords(self._items["freeze_line"], x, self.DETAIL_TOP + 1, x, self.DETAIL_BOTTOM - 1)
         self.coords(self._items["freeze_label"], x, self.DETAIL_BOTTOM - 2)
-        self.itemconfigure(self._items["freeze_line"], state="normal")
-        self.itemconfigure(self._items["freeze_label"], state="normal")
+        self._set_item_options(self._items["freeze_line"], state="normal")
+        self._set_item_options(self._items["freeze_label"], state="normal")
 
     def _render_overview(self, model: TimelineModel, detail_start: int, detail_end: int, x0: float, x1: float) -> None:
         full_start, full_end = model.start_ns, max(model.start_ns + 1, model.end_ns)
@@ -527,32 +567,37 @@ class ProfessionalTimeline(tk.Canvas):
             if assist_start <= assist_end:
                 aa0 = self._time_to_x(assist_start, full_start, full_end, x0, x1)
                 aa1 = self._time_to_x(assist_end, full_start, full_end, x0, x1)
-                self.coords(self._items["overview_assist"], aa0, self.OVERVIEW_TOP + 7, aa1, self.OVERVIEW_BOTTOM - 7)
-                self.itemconfigure(self._items["overview_assist"], state="normal")
+                self.coords(self._items["overview_assist"], aa0, self.OVERVIEW_TOP + 4, aa1, self.OVERVIEW_BOTTOM - 4)
+                self._set_item_options(self._items["overview_assist"], state="normal")
             else:
-                self.itemconfigure(self._items["overview_assist"], state="hidden")
+                self._set_item_options(self._items["overview_assist"], state="hidden")
         else:
-            self.itemconfigure(self._items["overview_assist"], state="hidden")
+            self._set_item_options(self._items["overview_assist"], state="hidden")
         if model.predicted_frame_ns is not None and full_start <= model.predicted_frame_ns <= full_end:
             prediction_x = self._time_to_x(model.predicted_frame_ns, full_start, full_end, x0, x1)
             self.coords(self._items["overview_prediction"], prediction_x, self.OVERVIEW_TOP + 2, prediction_x, self.OVERVIEW_BOTTOM - 2)
-            self.itemconfigure(self._items["overview_prediction"], state="normal")
+            self._set_item_options(self._items["overview_prediction"], state="normal")
         else:
-            self.itemconfigure(self._items["overview_prediction"], state="hidden")
+            self._set_item_options(self._items["overview_prediction"], state="hidden")
 
         vx0 = self._time_to_x(detail_start, full_start, full_end, x0, x1)
         vx1 = self._time_to_x(detail_end, full_start, full_end, x0, x1)
-        self.coords(self._items["overview_viewport"], max(x0, vx0), self.OVERVIEW_TOP + 1, min(x1, vx1), self.OVERVIEW_BOTTOM - 1)
+        self.coords(self._items["overview_viewport"], max(x0, min(x1, vx0)), self.OVERVIEW_TOP + 1,
+                    max(x0, min(x1, vx1)), self.OVERVIEW_BOTTOM - 1)
         px = self._time_to_x(model.playhead_ns, full_start, full_end, x0, x1)
         self.coords(self._items["overview_playhead"], px, self.OVERVIEW_TOP, px, self.OVERVIEW_BOTTOM)
 
         if model.freeze_ns is not None and full_start <= model.freeze_ns <= full_end:
             fx = self._time_to_x(model.freeze_ns, full_start, full_end, x0, x1)
             self.coords(self._items["overview_freeze"], fx, self.OVERVIEW_TOP + 1, fx, self.OVERVIEW_BOTTOM - 1)
-            self.itemconfigure(self._items["overview_freeze"], state="normal")
+            self._set_item_options(self._items["overview_freeze"], state="normal")
         else:
-            self.itemconfigure(self._items["overview_freeze"], state="hidden")
+            self._set_item_options(self._items["overview_freeze"], state="hidden")
 
+        axis_key = (full_start, full_end, model.reference_ns, x0, x1)
+        if self._overview_axis_key == axis_key:
+            return
+        self._overview_axis_key = axis_key
         duration = (full_end - full_start) / 1e9
         step = choose_tick_step(duration, int(x1 - x0), 140)
         first = math.ceil(((full_start - model.reference_ns) / 1e9) / step) * step
@@ -564,24 +609,91 @@ class ProfessionalTimeline(tk.Canvas):
             x = self._time_to_x(ts, full_start, full_end, x0, x1)
             item = self._overview_ticks[i]
             self.coords(item, x, self.OVERVIEW_TOP + 1, x, self.OVERVIEW_TOP + 5)
-            self.itemconfigure(item, state="normal")
+            self._set_item_options(item, state="normal")
             i += 1
             t += step
         self._hide_from(self._overview_ticks, i)
 
+    def _attempt_strip_bounds(self, width: int | None = None) -> tuple[int, int, int]:
+        width = max(240, width or self.winfo_width())
+        left, right = self.SIDE_PAD + 93, width - self.SIDE_PAD - 25
+        return left, right, max(1, (right - left) // self.ATTEMPT_WIDTH)
+
+    def _render_attempt_strip(self, width: int) -> None:
+        left, right, capacity = self._attempt_strip_bounds(width)
+        if self._reveal_active_attempt and self._active_attempt_index is not None:
+            index = self._active_attempt_index
+            self._attempt_offset = max(index - capacity + 1, min(index, self._attempt_offset))
+        self._reveal_active_attempt = False
+        end_offset = max(0, len(self._attempts) - capacity)
+        self._attempt_offset = max(0, min(self._attempt_offset, end_offset))
+        key = (width, self._attempts, self._attempt_offset, self._active_attempt_id)
+        if key == self._attempt_strip_key:
+            return
+        self._attempt_strip_key = key
+        p = self.palette
+        y = (self.ATTEMPTS_TOP + self.ATTEMPTS_BOTTOM) / 2
+        label = self._items["attempts_label"]
+        self.coords(label, self.SIDE_PAD, y)
+        self.itemconfigure(label, anchor="w", fill=p["muted"], state="normal", text=tr(self.language, "timeline.captures"))
+        for side, x, glyph, enabled in (
+            ("left", left - 12, "‹", self._attempt_offset > 0),
+            ("right", right + 12, "›", self._attempt_offset < end_offset),
+        ):
+            item = self._items[f"attempts_{side}"]
+            self.coords(item, x, y)
+            self.itemconfigure(item, state="normal" if end_offset else "hidden", text=glyph,
+                               fill=p["text"] if enabled else p["muted"])
+
+        visible = self._attempts[self._attempt_offset:self._attempt_offset + capacity]
+        for i, (attempt_id, decision) in enumerate(visible):
+            if i == len(self._attempt_cards):
+                self._attempt_cards.append((
+                    self.create_rectangle(0, 0, 0, 0),
+                    self.create_text(0, 0, font=("Segoe UI Semibold", 8)),
+                ))
+            card, label = self._attempt_cards[i]
+            x = left + i * self.ATTEMPT_WIDTH
+            selected = attempt_id == self._active_attempt_id
+            fill = p[{
+                AttemptDecision.VALID: "valid_soft", AttemptDecision.FOUL: "foul_soft",
+                AttemptDecision.REVIEW: "review_soft",
+            }.get(decision, "timeline")]
+            self.coords(card, x, self.ATTEMPTS_TOP + 2, x + self.ATTEMPT_WIDTH - 5, self.ATTEMPTS_BOTTOM - 2)
+            self.itemconfigure(card, state="normal", fill=fill,
+                               outline=p["accent"] if selected else p["border"], width=2 if selected else 1)
+            self.coords(label, x + (self.ATTEMPT_WIDTH - 5) / 2, y)
+            self.itemconfigure(label, state="normal", fill=p["text"],
+                               text=f"{'▶ ' if selected else ''}#{attempt_id:02d}")
+        for card, label in self._attempt_cards[len(visible):]:
+            self.itemconfigure(card, state="hidden")
+            self.itemconfigure(label, state="hidden")
+
+    def _set_item_options(self, item: int, **options) -> None:
+        previous = self._rendered_options.setdefault(item, {})
+        changes = {key: value for key, value in options.items() if previous.get(key) != value}
+        if changes:
+            self.itemconfigure(item, **changes)
+            previous.update(changes)
+
     def _hide_pools(self) -> None:
+        self._overview_axis_key = None
         for pool in (self._major_lines, self._major_labels, self._minor_lines, self._marker_lines, self._overview_ticks):
             self._hide_from(pool, 0)
         for name in (
+            "detail_available", "unavailable_left", "unavailable_right",
+            "overview_available", "overview_viewport", "overview_playhead",
             "freeze_line", "freeze_label", "overview_freeze", "record_start_line", "record_end_line",
             "record_start_label", "record_end_label", "assist_band", "confidence_band", "prediction_line",
             "prediction_diamond", "prediction_label", "overview_assist", "overview_prediction",
         ):
-            self.itemconfigure(self._items[name], state="hidden")
+            self._set_item_options(self._items[name], state="hidden")
 
     def _hide_from(self, items: list[int], start: int) -> None:
-        for item in items[start:]:
-            self.itemconfigure(item, state="hidden")
+        previous = self._visible_counts.get(id(items), 0)
+        for item in items[start:previous]:
+            self._set_item_options(item, state="hidden")
+        self._visible_counts[id(items)] = start
 
     @staticmethod
     def _time_to_x(timestamp_ns: int, start_ns: int, end_ns: int, x0: float, x1: float) -> float:
@@ -601,6 +713,17 @@ class ProfessionalTimeline(tk.Canvas):
 
     def _on_press(self, event) -> str:
         model = self.model
+        if self.ATTEMPTS_TOP <= event.y <= self.ATTEMPTS_BOTTOM:
+            left, right, _ = self._attempt_strip_bounds()
+            if left <= event.x < right:
+                self._attempt_drag = True
+                self._attempt_press_x = event.x
+                self._attempt_press_offset = self._attempt_offset
+            elif left - 24 <= event.x < left:
+                self._move_attempt_strip(self._attempt_offset - 1)
+            elif right <= event.x < right + 24:
+                self._move_attempt_strip(self._attempt_offset + 1)
+            return "break"
         if self._zoom_region(event.x, event.y):
             self._zoom_dragging = True
             self._set_zoom_from_x(event.x)
@@ -610,19 +733,23 @@ class ProfessionalTimeline(tk.Canvas):
             return "break"
         self._drag_region = region
         self._drag_start_x = event.x
-        self._drag_start_playhead_ns = model.playhead_ns
         if region == "overview":
             self._queue_seek(self._overview_time_at(event.x))
         else:
-            # A click jumps to the time under the cursor. A subsequent drag uses
-            # fixed-playhead scrubbing, which avoids the old elastic cursor feel.
+            # Start the drag at the time under the pointer so it cannot jump
+            # back to the previous playhead when the pointer first moves.
             detail_start, detail_end = centered_window(model.playhead_ns, self.detail_seconds)
             target = self._x_to_time(event.x, detail_start, detail_end, self.SIDE_PAD, self.winfo_width() - self.SIDE_PAD)
-            self._queue_seek(self._clamp_to_media(target))
+            self._drag_start_playhead_ns = self._clamp_to_media(target)
+            self._queue_seek(self._drag_start_playhead_ns)
         return "break"
 
     def _on_drag(self, event) -> str:
         model = self.model
+        if self._attempt_drag:
+            delta = round((self._attempt_press_x - event.x) / self.ATTEMPT_WIDTH)
+            self._move_attempt_strip(self._attempt_press_offset + delta)
+            return "break"
         if self._zoom_dragging:
             self._set_zoom_from_x(event.x)
             return "break"
@@ -633,17 +760,36 @@ class ProfessionalTimeline(tk.Canvas):
         else:
             usable = max(1, self.winfo_width() - 2 * self.SIDE_PAD)
             delta_seconds = (event.x - self._drag_start_x) / usable * self.detail_seconds
-            target = self._drag_start_playhead_ns + int(delta_seconds * 1e9)
+            target = self._drag_start_playhead_ns - int(delta_seconds * 1e9)
             self._queue_seek(self._clamp_to_media(target))
         return "break"
 
-    def _on_release(self, _event) -> str:
+    def _on_release(self, event) -> str:
+        if self._attempt_drag:
+            self._attempt_drag = False
+            left, right, capacity = self._attempt_strip_bounds()
+            if (event is not None and self.on_open_attempt is not None and abs(event.x - self._attempt_press_x) <= 5
+                    and self._attempt_offset == self._attempt_press_offset and left <= event.x < right
+                    and self.ATTEMPTS_TOP <= event.y <= self.ATTEMPTS_BOTTOM):
+                slot, within_card = divmod(event.x - left, self.ATTEMPT_WIDTH)
+                index = self._attempt_offset + slot
+                if slot < capacity and within_card <= self.ATTEMPT_WIDTH - 5 and index < len(self._attempts):
+                    self._queued_seek_ns = None
+                    self.on_open_attempt(self._attempts[index][0])
+            return "break"
         commit_zoom = self._zoom_dragging
         self._drag_region = None
         self._zoom_dragging = False
         if commit_zoom:
             self._commit_zoom()
         return "break"
+
+    def _move_attempt_strip(self, offset: int) -> None:
+        _, _, capacity = self._attempt_strip_bounds()
+        offset = max(0, min(offset, len(self._attempts) - capacity))
+        if offset != self._attempt_offset:
+            self._attempt_offset = offset
+            self.request_render()
 
     def _zoom_bounds(self) -> tuple[float, float]:
         return self.min_detail_seconds, self.max_detail_seconds
@@ -699,12 +845,17 @@ class ProfessionalTimeline(tk.Canvas):
         if timestamp is not None:
             self.on_seek(timestamp)
 
-    def _on_double_click(self, _event) -> str:
-        if self.model and self.model.freeze_ns is not None:
+    def _on_double_click(self, event) -> str:
+        if self.ATTEMPTS_TOP <= event.y <= self.ATTEMPTS_BOTTOM:
+            return self._on_press(event)
+        if self._region_for_y(event.y) and self.model and not self.model.is_live and self.model.freeze_ns is not None:
             self._queue_seek(self.model.freeze_ns)
         return "break"
 
     def _on_wheel(self, event) -> str:
+        if self.ATTEMPTS_TOP <= event.y <= self.ATTEMPTS_BOTTOM:
+            self._move_attempt_strip(self._attempt_offset + (-1 if event.delta > 0 else 1))
+            return "break"
         # Fixed-centre zoom. There is no detached detail centre to lose track of.
         factor = .82 if event.delta > 0 else 1.22
         self.detail_seconds = max(self.min_detail_seconds, min(self.max_detail_seconds, self.detail_seconds * factor))
