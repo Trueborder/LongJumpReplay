@@ -45,7 +45,7 @@ DEFAULT_HOTKEYS = {
 _LOGGER = logging.getLogger(__name__)
 
 MIN_ATTEMPTS_PANEL_WIDTH = 220
-MIN_TIMELINE_HEIGHT = 150
+MIN_TIMELINE_HEIGHT = 105
 MAX_TIMELINE_HEIGHT = 500
 
 
@@ -179,7 +179,7 @@ class DisplayConfig:
     show_capture_warnings: bool = True
     show_takeoff_assist_badge: bool = True
     attempts_panel_width: int = 360
-    timeline_height: int = 164
+    timeline_height: int = 105
     guide_enabled: bool = False
     guide_x_ratio: float = 0.5
     guide_y_ratio: float = 0.5

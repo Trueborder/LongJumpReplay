@@ -287,7 +287,7 @@ def test_startup_respects_hidden_panes_and_can_restore_timeline(tmp_path):
     assert sizes["hidden_flags"] == (False, False, False, False, False)
     assert sizes["hidden_widgets"] == [False] * 4
     assert sizes["video"] > 250
-    assert 143 <= sizes["timeline"] <= 190
+    assert 95 <= sizes["timeline"] <= 125
     assert sizes["timeline_hint"] <= 2
     assert sizes["replay_width"] > 400
 
@@ -316,7 +316,7 @@ def test_withdrawn_startup_waits_for_real_geometry_before_positioning_timeline(t
     root.after(5500, lambda: root.destroy() if root.winfo_exists() else None)
     root.mainloop()
     assert sizes['video'] > 250
-    assert 140 <= sizes['timeline'] <= 190
+    assert 100 <= sizes['timeline'] <= 125
 
 
 def test_applying_unchanged_settings_preserves_timeline_size(monkeypatch, tmp_path):
@@ -416,7 +416,7 @@ def test_showing_timeline_restores_a_usable_height(tmp_path):
     root.after(500, hide_then_show)
     root.after(5500, lambda: root.destroy() if root.winfo_exists() else None)
     root.mainloop()
-    assert result['height'] >= 140
+    assert result['height'] >= MIN_TIMELINE_HEIGHT
     assert result['saved_height'] >= MIN_TIMELINE_HEIGHT
 
 

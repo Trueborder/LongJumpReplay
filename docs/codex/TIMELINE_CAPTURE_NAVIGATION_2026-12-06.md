@@ -1,5 +1,9 @@
 # Timeline capture navigation
 
+## Single timeline follow-up
+
+The compact fixed-playhead ruler shows available video intervals and jump-frame marks on the same wall-clock scale. Its zoom controls which intervals are visible. Freeze stamps and the additional overview and capture-history rows are hidden. The default timeline height is 105 pixels. Capture selection remains in Recordings and Competition Board.
+
 ## Follow-up
 
 The capture buttons were replaced with a chronological history of recorded video intervals and jump-frame marks. Earlier captures stay visible after returning to Live and when another capture is selected, while they remain available in the attempt library. Wall-clock time places recovered captures alongside current ones. The selected interval has an accent outline. Opening a capture remains available from Recordings and Competition Board. The detail ruler and overview continue to seek within the current frozen capture.

@@ -45,13 +45,8 @@ def test_timeline_reuses_canvas_items_and_fixed_playhead(tmp_path):
     item_count = len(timeline.find_all())
     assert "help" not in timeline._items  # Guidance lives below the canvas and cannot be clipped.
     assert timeline.coords(timeline._items["focus_band"])
-    assert timeline.itemcget(timeline._items["assist_band"], "state") == "normal"
-    assert timeline.itemcget(timeline._items["confidence_band"], "state") == "normal"
-    assert timeline.itemcget(timeline._items["prediction_line"], "state") == "normal"
-    assert timeline.itemcget(timeline._items["overview_assist"], "state") == "normal"
-    assert timeline.itemcget(timeline._items["overview_prediction"], "state") == "normal"
-    assert "82%" in timeline.itemcget(timeline._items["prediction_label"], "text")
-    assert timeline.itemcget(timeline._items["record_start_label"], "text").count(":") == 2
+    assert timeline.itemcget(timeline._items["freeze_line"], "state") == "hidden"
+    assert timeline.itemcget(timeline._items["overview_bg"], "state") == "hidden"
     first_x = timeline.coords(timeline._items["fixed_playhead"])[0]
 
     for i in range(120):
@@ -114,7 +109,7 @@ def test_saved_segments_and_jump_marks_persist_when_selection_changes():
         timeline = ProfessionalTimeline(root, DARK, lambda _ts: None)
         timeline.pack(fill="both", expand=True)
         root.update()
-        segments = ((1, 100, 120, 110), (2, 200, 220, 210))
+        segments = ((1, 1_700_000_005_000_000_000, 1_700_000_008_000_000_000, 1_700_000_007_000_000_000), (2, 1_700_000_018_000_000_000, 1_700_000_021_000_000_000, 1_700_000_020_000_000_000))
         timeline.set_attempts(segments, 1)
         timeline.set_model(_model(15_000_000_000))
         root.update_idletasks()
@@ -122,9 +117,13 @@ def test_saved_segments_and_jump_marks_persist_when_selection_changes():
         timeline.set_attempts(segments, 2)
         timeline.set_model(replace(_model(16_000_000_000), is_live=True))
         root.update_idletasks()
-        assert [timeline.coords(band) for band, _ in timeline._attempt_cards] == coordinates
+        assert all(timeline.itemcget(band, "state") == "normal" for band, _ in timeline._attempt_cards)
+        assert timeline.coords(timeline._attempt_cards[0][0])[0] < coordinates[0][0]
         assert all(timeline.itemcget(mark, "state") == "normal" for _, mark in timeline._attempt_cards)
         assert timeline.coords(timeline._attempt_cards[0][1])[0] < timeline.coords(timeline._attempt_cards[1][1])[0]
+        timeline.set_attempts(((1, segments[0][1], segments[0][2], None), segments[1]), 2)
+        root.update_idletasks()
+        assert timeline.itemcget(timeline._attempt_cards[0][1], "state") == "hidden"
     finally:
         root.destroy()
 

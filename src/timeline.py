@@ -85,7 +85,7 @@ class ProfessionalTimeline(tk.Canvas):
     ) -> None:
         super().__init__(
             master,
-            height=154,
+            height=94,
             background=palette["surface"],
             highlightthickness=1,
             highlightbackground=palette["border"],
@@ -193,7 +193,13 @@ class ProfessionalTimeline(tk.Canvas):
         self._minor_lines = [self.create_line(0, 0, 0, 0, fill=p["border"], state="hidden") for _ in range(self.MAX_MINOR_TICKS)]
         self._marker_lines = [self.create_line(0, 0, 0, 0, fill=p["accent_hover"], dash=(2, 2), state="hidden") for _ in range(self.MAX_MARKERS)]
         self._overview_ticks = [self.create_line(0, 0, 0, 0, fill=p["tick"], state="hidden") for _ in range(self.MAX_OVERVIEW_TICKS)]
-        self._items["attempts_label"] = self.create_text(0, 0, font=("Segoe UI", 8), state="hidden")
+        for key in ("overview_bg", "overview_available", "overview_viewport", "overview_playhead",
+                    "overview_freeze", "overview_assist", "overview_prediction",
+                    "freeze_line", "freeze_label"):
+            self.itemconfigure(self._items[key], state="hidden")
+        for key in ("assist", "prediction"):
+            self.itemconfigure(self._items[f"legend_{key}_swatch"], state="hidden")
+            self.itemconfigure(self._items[f"legend_{key}_label"], state="hidden")
 
     def set_attempts(self, attempts: tuple, active_id: int | None) -> None:
         if self._attempts != attempts or self._active_attempt_id != active_id:
@@ -365,13 +371,15 @@ class ProfessionalTimeline(tk.Canvas):
             self.tag_raise(self._items["fixed_playhead"])
             self.tag_raise(self._items["playhead_cap"])
 
-        self._render_attempt_strip(w)
 
         model = self.model
         if model is None or model.end_ns <= model.start_ns:
             self._set_item_options(self._items["mode"], text=tr(self.language, "timeline.title"))
             self._set_item_options(self._items["timecode"], text=tr(self.language, "timeline.waiting"))
             self._hide_pools()
+            for band, mark in self._attempt_cards:
+                self.itemconfigure(band, state="hidden")
+                self.itemconfigure(mark, state="hidden")
             return
 
         playhead = self._animated_playhead_ns if self._animated_playhead_ns is not None else model.playhead_ns
@@ -388,20 +396,15 @@ class ProfessionalTimeline(tk.Canvas):
         ax0 = self._time_to_x(available_start, detail_start, detail_end, x0, x1)
         ax1 = self._time_to_x(available_end, detail_start, detail_end, x0, x1)
         ax0c, ax1c = max(x0, min(x1, ax0)), max(x0, min(x1, ax1))
-        for name in ("detail_available", "unavailable_left", "unavailable_right",
-                     "overview_available", "overview_viewport", "overview_playhead"):
+        for name in ("detail_available", "unavailable_left", "unavailable_right"):
             self._set_item_options(self._items[name], state="normal")
         self.coords(self._items["detail_available"], ax0c, self.DETAIL_TOP + 25, ax1c, self.DETAIL_BOTTOM - 5)
         self.coords(self._items["unavailable_left"], x0 + 1, self.DETAIL_TOP + 1, max(x0 + 1, ax0c), self.DETAIL_BOTTOM - 1)
         self.coords(self._items["unavailable_right"], min(x1 - 1, ax1c), self.DETAIL_TOP + 1, x1 - 1, self.DETAIL_BOTTOM - 1)
 
         self._render_detail_ticks(model, detail_start, detail_end, x0, x1)
-        self._render_markers(model, detail_start, detail_end, x0, x1)
-        self._render_recording_bounds(model, detail_start, detail_end, x0, x1)
-        self._render_assist(model, detail_start, detail_end, x0, x1)
-        self._render_prediction(model, detail_start, detail_end, x0, x1)
-        self._render_freeze(model, detail_start, detail_end, x0, x1)
-        self._render_overview(model, detail_start, detail_end, x0, x1)
+        self._render_attempt_segments(model, detail_start, detail_end, x0, x1)
+
 
     def _render_detail_ticks(self, model: TimelineModel, start_ns: int, end_ns: int, x0: float, x1: float) -> None:
         duration = (end_ns - start_ns) / 1e9
@@ -596,35 +599,34 @@ class ProfessionalTimeline(tk.Canvas):
             t += step
         self._hide_from(self._overview_ticks, i)
 
-    def _render_attempt_strip(self, width: int) -> None:
-        key = (width, self._attempts, self._active_attempt_id)
-        if key == self._attempt_strip_key:
+    def _render_attempt_segments(self, model: TimelineModel, start_ns: int, end_ns: int,
+                                 left: float, right: float) -> None:
+        wall_offset = model.wall_start_ns - model.start_ns
+        if not model.wall_start_ns:
             return
-        self._attempt_strip_key = key
-        label = self._items["attempts_label"]
-        self.coords(label, self.SIDE_PAD, (self.ATTEMPTS_TOP + self.ATTEMPTS_BOTTOM) / 2)
-        self.itemconfigure(label, anchor="w", fill=self.palette["muted"],
-                           state="normal", text=tr(self.language, "timeline.captures"))
-        if self._attempts:
-            start = min(item[1] for item in self._attempts)
-            end = max(item[2] for item in self._attempts)
-            left, right = self.SIDE_PAD + 80, width - self.SIDE_PAD
-            for index, (attempt_id, clip_start, clip_end, jump) in enumerate(self._attempts):
-                if index == len(self._attempt_cards):
-                    self._attempt_cards.append((self.create_rectangle(0, 0, 0, 0),
-                                                self.create_line(0, 0, 0, 0)))
-                band, mark = self._attempt_cards[index]
-                x0 = self._time_to_x(clip_start, start, end, left, right)
-                x1 = self._time_to_x(clip_end, start, end, left, right)
-                marker = self._time_to_x(jump, start, end, left, right)
-                self.coords(band, x0, self.ATTEMPTS_TOP + 4, max(x0 + 2, x1), self.ATTEMPTS_BOTTOM - 4)
-                self.itemconfigure(band, state="normal", fill=self.palette["recorded"],
-                                   outline=self.palette["accent"] if attempt_id == self._active_attempt_id else "")
-                self.coords(mark, marker, self.ATTEMPTS_TOP + 2, marker, self.ATTEMPTS_BOTTOM - 2)
+        wall_start, wall_end = start_ns + wall_offset, end_ns + wall_offset
+        visible = [item for item in self._attempts if item[2] >= wall_start and item[1] <= wall_end]
+        for index, (attempt_id, clip_start, clip_end, jump) in enumerate(visible):
+            if index == len(self._attempt_cards):
+                self._attempt_cards.append((self.create_rectangle(0, 0, 0, 0),
+                                            self.create_line(0, 0, 0, 0)))
+            band, mark = self._attempt_cards[index]
+            x0 = self._time_to_x(max(wall_start, clip_start), wall_start, wall_end, left, right)
+            x1 = self._time_to_x(min(wall_end, clip_end), wall_start, wall_end, left, right)
+            self.coords(band, x0, self.DETAIL_TOP + 26, max(x0 + 1, x1), self.DETAIL_BOTTOM - 5)
+            self.itemconfigure(band, state="normal", fill=self.palette["recorded"],
+                               outline=self.palette["accent"] if attempt_id == self._active_attempt_id else "")
+            if jump is not None and wall_start <= jump <= wall_end:
+                x = self._time_to_x(jump, wall_start, wall_end, left, right)
+                self.coords(mark, x, self.DETAIL_TOP + 19, x, self.DETAIL_BOTTOM - 2)
                 self.itemconfigure(mark, state="normal", fill=self.palette["prediction"], width=2)
-        for band, mark in self._attempt_cards[len(self._attempts):]:
+            else:
+                self.itemconfigure(mark, state="hidden")
+        for band, mark in self._attempt_cards[len(visible):]:
             self.itemconfigure(band, state="hidden")
             self.itemconfigure(mark, state="hidden")
+        self.tag_raise(self._items["fixed_playhead"])
+        self.tag_raise(self._items["playhead_cap"])
 
     def _set_item_options(self, item: int, **options) -> None:
         previous = self._rendered_options.setdefault(item, {})
@@ -664,8 +666,6 @@ class ProfessionalTimeline(tk.Canvas):
     def _region_for_y(self, y: int) -> str | None:
         if self.DETAIL_TOP <= y <= self.DETAIL_BOTTOM:
             return "detail"
-        if self.OVERVIEW_TOP - 4 <= y <= self.OVERVIEW_BOTTOM + 4:
-            return "overview"
         return None
 
     def _on_press(self, event) -> str:

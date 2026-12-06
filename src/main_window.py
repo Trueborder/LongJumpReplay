@@ -130,7 +130,7 @@ def first_available_camera(
 class MainWindow:
     # The canvas requests 154 px.  The compact default adds only its wrapper
     # padding, while the sash still permits a taller or shorter operator view.
-    TIMELINE_USABLE_HEIGHT = 164
+    TIMELINE_USABLE_HEIGHT = 105
     VIDEO_USABLE_HEIGHT = 260
 
     def __init__(
@@ -377,7 +377,7 @@ class MainWindow:
         """Repair legacy panel dimensions while preserving visibility choices."""
         display = self.config.display
         clamp_display_panel_sizes(display)
-        if display.timeline_height in {200, 208, 220}:
+        if display.timeline_height in {150, 164, 200, 208, 220}:
             display.timeline_height = self.TIMELINE_USABLE_HEIGHT
 
     def _build_variables(self) -> None:
@@ -1931,7 +1931,10 @@ class MainWindow:
                 available_start_ns=attempt.start_timestamp_ns,
                 available_end_ns=attempt.end_timestamp_ns,
                 is_live=False,
-                wall_start_ns=attempt.media_start_wall_time_ns or int(attempt.created_wall_time * 1_000_000_000),
+                wall_start_ns=attempt.media_start_wall_time_ns or (
+                    int(attempt.created_wall_time * 1_000_000_000)
+                    - max(0, attempt.freeze_timestamp_ns - attempt.start_timestamp_ns)
+                ),
                 assist_start_ns=attempt.takeoff_analysis_start_ns,
                 assist_end_ns=attempt.takeoff_analysis_end_ns,
                 predicted_frame_ns=predicted_frame_ns,
@@ -2360,14 +2363,16 @@ class MainWindow:
                 continue
             start = attempt.media_start_wall_time_ns or int(attempt.created_wall_time * 1e9) - max(0, attempt.freeze_timestamp_ns - attempt.start_timestamp_ns)
             end = start + max(1, attempt.end_timestamp_ns - attempt.start_timestamp_ns)
-            jump_timestamp = attempt.freeze_timestamp_ns
-            if attempt.takeoff_candidate_index is not None:
-                index = attempt.takeoff_candidate_index
+            jump = None
+            index = attempt.takeoff_candidate_index
+            if index is None:
+                index = attempt.automatic_advisory_frame_index
+            if index is not None:
                 if 0 <= index < len(attempt.capture_timestamps_ns):
                     jump_timestamp = attempt.capture_timestamps_ns[index]
                 else:
                     jump_timestamp = attempt.start_timestamp_ns + int(index / max(1.0, attempt.fps) * 1e9)
-            jump = start + max(0, min(end - start, jump_timestamp - attempt.start_timestamp_ns))
+                jump = start + max(0, min(end - start, jump_timestamp - attempt.start_timestamp_ns))
             segments.append((attempt.attempt_id, start, end, jump))
         self.timeline.set_attempts(tuple(segments), active_id)
 
