@@ -1,5 +1,11 @@
 # LongJumpReplay changelog
 
+## 6.2.12 - 2026-12-06
+
+- Improves the competition board, round selection, menus, side panel and foul-line visibility.
+- Prevents a camera restart from releasing an OpenCV camera while it is being read.
+- Refines competition setup, board calibration, replay navigation and automatic judging.
+
 ## Pantheon rank comparison and details — 2026-10-18
 
 - Moves supporter ranks out of Store into a dedicated Rank page, keeping the store focused on coins, tokens and its free daily reward.
