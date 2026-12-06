@@ -1,8 +1,38 @@
 import time
+from threading import Event
 
-from src.capture import CaptureEngine
+from src.capture import CaptureEngine, OpenCVCameraSource
 from src.config import BufferConfig, CameraConfig
 from src.ring_buffer import TimeRingBuffer
+
+
+def test_stopping_blocked_opencv_read_does_not_release_from_another_thread():
+    entered, finish = Event(), Event()
+    closed = []
+
+    class BlockingCamera(OpenCVCameraSource):
+        def open(self):
+            pass
+
+        def read(self):
+            entered.set()
+            finish.wait(3)
+            return False, None
+
+        def close(self):
+            from threading import current_thread
+            closed.append(current_thread().name)
+
+    camera = CameraConfig(source_type="camera")
+    engine = CaptureEngine(camera, BufferConfig(), TimeRingBuffer(2, 128))
+    engine._make_source = lambda: BlockingCamera(camera)
+    engine.start()
+    assert entered.wait(2)
+    assert "capture" in engine.stop(timeout=.1)
+    assert closed == []
+    finish.set()
+    engine._capture_thread.join(2)
+    assert closed == ["capture"]
 
 
 def test_synthetic_capture_stops_cleanly():

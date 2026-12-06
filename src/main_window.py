@@ -1385,7 +1385,7 @@ class MainWindow:
                     self._system_pause_transition = False
                     self._set_system_paused_ui()
 
-        if self._camera_retrying and self._camera_retry_stop_complete:
+        if self._camera_retrying and self._camera_retry_stop_complete and not self.capture.is_running:
             self._camera_retry_stop_complete = False
             self._camera_start_started_at = now
             self._camera_start_deadline = now + 10.0

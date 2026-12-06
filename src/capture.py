@@ -410,10 +410,12 @@ class CaptureEngine:
         self._stop_event.set()
         with self._source_lock:
             source = self._current_source
-        if isinstance(source, VideoFileSource):
-            # FFmpeg can still be inside read(). The capture thread releases
-            # the file in its finally block after reading has stopped.
-            source.request_stop()
+        if isinstance(source, (VideoFileSource, OpenCVCameraSource, NativeThenOpenCVSource)):
+            # OpenCV backends must be released by the thread performing read.
+            # Releasing DirectShow from here can corrupt its native heap while
+            # read() is still in progress. A blocked driver may outlive timeout.
+            if isinstance(source, VideoFileSource):
+                source.request_stop()
         elif source is not None:
             try:
                 source.close()  # release() usually unblocks DirectShow/MSMF read
