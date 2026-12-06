@@ -239,22 +239,19 @@ class CompetitionSession:
         current_key = rotation_key(current)
         return next((assignment for assignment in pending if rotation_key(assignment) > current_key), pending[0])
 
-    def advance(self, attempts: Iterable[AttemptSession]) -> RosterAssignment | None:
+    def advance(self, attempts: Iterable[AttemptSession], completed: RosterAssignment | None = None) -> RosterAssignment | None:
         if not self.config.enabled:
             return None
         attempts_list = list(attempts)
         group = self.current_group()
-        pending = self.pending_assignments(attempts_list, group)
-        if not pending:
-            return None
-        current = self.current_competitor()
-        used_current = self.used_attempt_numbers(attempts_list, group, current)
-        current_try = max(used_current, default=0)
-        order = self.finalists(group) if self.final_started(group) else list(range(1, self.competitor_count(group) + 1))
-        pos = {number: index for index, number in enumerate(order)}
-        current_key = (current_try, pos.get(current, -1))
-        target = next((a for a in pending if (a.attempt_number, pos.get(a.competitor_number, -1)) > current_key), pending[0])
-        self.set_current(group, target.competitor_number)
+        if completed is None:
+            current = self.current_competitor()
+            used = self.used_attempt_numbers(attempts_list, group, current)
+            phase = "final" if self.final_started(group) else "qualification"
+            completed = RosterAssignment(group, current, max(used, default=0), phase)
+        target = self.next_assignment_after(attempts_list, completed)
+        if target is not None:
+            self.select_attempt_cell(target.group, target.competitor_number, target.attempt_number)
         return target
 
     def qualification_complete(self, attempts: Iterable[AttemptSession], group: str | None = None) -> bool:

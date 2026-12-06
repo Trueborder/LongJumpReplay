@@ -1,19 +1,21 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date
 from html import unescape
 import re
+from queue import Empty, Queue
 from threading import Thread
 import tkinter as tk
 from tkinter import ttk
 from typing import Callable
-from urllib.parse import urljoin
+from urllib.error import HTTPError
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 from .adjudication import AthleteContext
 from .i18n import Translator
-from .theme import configure_popup, show_themed_info
+from .theme import configure_popup
 
 
 BASE_URL = "https://online.atletika.cz"
@@ -27,6 +29,7 @@ class AtletikaEvent:
     date_text: str
     name: str
     place: str
+    entry_path: str = ""
 
     @property
     def url(self) -> str:
@@ -52,7 +55,7 @@ def _fetch(url: str, timeout: float = 8.0) -> str:
 
 
 def _row_includes_day(text: str, day: date) -> bool:
-    normalized = " ".join(text.split())
+    normalized = " ".join(text.replace("–", "-").split())
     cross = re.search(r"(\d{1,2})\.\s*(\d{1,2})\.\s*-\s*(\d{1,2})\.\s*(\d{1,2})\.\s*(\d{4})", normalized)
     if cross:
         start = date(int(cross[5]), int(cross[2]), int(cross[1]))
@@ -78,7 +81,10 @@ def parse_calendar_events(html: str, day: date) -> list[AtletikaEvent]:
         if not date_match or not info_match or not title_match:
             continue
         date_text = _plain(date_match.group(1))
-        if not _row_includes_day(date_text, day):
+        try:
+            if not _row_includes_day(date_text, day):
+                continue
+        except ValueError:
             continue
         links = re.findall(r'href="([^"]+)"', row, flags=re.I)
         event_id = ""
@@ -90,7 +96,10 @@ def parse_calendar_events(html: str, day: date) -> list[AtletikaEvent]:
             continue
         name = _plain(title_match.group(1))
         place = _plain(info_match.group(1)).removeprefix(name).strip(" ,")
-        events.append(AtletikaEvent(event_id, date_text, name, place))
+        entry_path = next((match[0] for link in links if (match := re.fullmatch(
+            r"/prihlasky/seznam-prihlasek(?:-akce)?/\d+", link, re.I,
+        ))), "")
+        events.append(AtletikaEvent(event_id, date_text, name, place, entry_path))
         seen.add(event_id)
     return events
 
@@ -102,10 +111,13 @@ def fetch_events(day: date) -> list[AtletikaEvent]:
 def _group_for_label(label: str) -> str:
     lowered = label.casefold()
     female = ("žákyn", "dorostenk", "juniork", "ženy", "dív", "women", "girls")
+    abbreviations = {"žky", "dky", "jky", "ž", "mlžky", "přky"}
+    if set(re.findall(r"[^\W\d_]+", lowered)) & abbreviations:
+        return "Girls"
     return "Girls" if any(token in lowered for token in female) else "Boys"
 
 
-def _parse_athletes(section: str, group: str) -> tuple[AthleteContext, ...]:
+def _parse_athletes(section: str, group: str, category: str) -> tuple[AthleteContext, ...]:
     athletes: list[AthleteContext] = []
     seen: set[str] = set()
     for row in re.findall(r'<tr[^>]*>(.*?)</tr>', section, flags=re.I | re.S):
@@ -122,9 +134,11 @@ def _parse_athletes(section: str, group: str) -> tuple[AthleteContext, ...]:
             continue
         seen.add(identity)
         number = len(athletes) + 1
+        cells = re.findall(r"<td\b[^>]*>(.*?)</td>", row, flags=re.I | re.S)
+        bib = _plain(cells[1]) if len(cells) >= 3 and "resultsEanLink" in cells[2] else ""
         athletes.append(AthleteContext(
             athlete_id=external_id or f"{group}:{number}:{name}", external_id=external_id,
-            group=group, category=group, competitor_number=number, start_order=number,
+            group=group, category=category, bib=bib, competitor_number=number, start_order=number,
             name=name, club=club,
         ))
     return tuple(athletes)
@@ -139,17 +153,92 @@ def parse_jump_rosters(html: str) -> list[JumpRoster]:
     for header, body in sections:
         label = _plain(header)
         folded = label.casefold()
-        if "skok dalek" not in folded and "long jump" not in folded:
+        if not _is_long_jump(folded):
             continue
         group = _group_for_label(label)
-        athletes = _parse_athletes(body, group)
+        category = re.split(r"\s+[-–]\s+", label, maxsplit=1)[-1]
+        athletes = _parse_athletes(body, group, category)
         if athletes:
             rosters.append(JumpRoster(label, group, athletes))
     return rosters
 
 
+def _is_long_jump(label: str) -> bool:
+    return any(term in label.casefold() for term in ("skok dalek", "dálka", "long jump"))
+
+
+def parse_entry_rosters(html: str) -> list[JumpRoster]:
+    table = re.search(r'<table\b[^>]*id="dataTable"[^>]*>(.*?)</table>', html, re.I | re.S)
+    if table is None:
+        return []
+    headings = [_plain(cell).casefold() for cell in re.findall(r"<th\b[^>]*>(.*?)</th>", table[1], re.I | re.S)]
+    required = ("kat.", "disciplína", "sč", "jméno", "příslušnost")
+    if any(key not in headings for key in required):
+        return []
+    positions = [headings.index(key) for key in required]
+    groups: dict[str, list[AthleteContext]] = {}
+    seen: set[tuple[str, str]] = set()
+    for row in re.findall(r"<tr\b[^>]*>(.*?)</tr>", table[1], re.I | re.S):
+        cells = re.findall(r"<td\b[^>]*>(.*?)</td>", row, re.I | re.S)
+        if len(cells) <= max(positions):
+            continue
+        category, discipline, bib, name, club = (_plain(cells[index]) for index in positions)
+        if not _is_long_jump(discipline) or not name:
+            continue
+        link = re.search(r"/vysledky-atleta/\d+/(\d+)", cells[positions[3]], re.I)
+        external_id = link[1] if link else ""
+        identity = (category, external_id or f"{name.casefold()}|{club.casefold()}")
+        if identity in seen:
+            continue
+        seen.add(identity)
+        roster = groups.setdefault(category, [])
+        number = len(roster) + 1
+        roster.append(AthleteContext(external_id or f"{category}:{number}:{name}",
+                                    group=_group_for_label(category), category=category,
+                                    competitor_number=number, start_order=number,
+                                    bib=bib, name=name, club=club, external_id=external_id))
+    return [JumpRoster(f"Skok daleký · {category}", _group_for_label(category), tuple(roster))
+            for category, roster in groups.items()]
+
+
 def fetch_jump_rosters(event: AtletikaEvent) -> list[JumpRoster]:
-    return parse_jump_rosters(_fetch(event.url))
+    # The calendar can publish entries before a results page is available.
+    try:
+        results = parse_jump_rosters(_fetch(event.url))
+    except HTTPError as error:
+        if error.code not in {404, 410, 500} or not event.entry_path:
+            raise
+        results = []
+    if results or not event.entry_path:
+        return results
+    return parse_entry_rosters(_fetch(f"{BASE_URL}{event.entry_path}"))
+
+
+def _event_link(value: str) -> tuple[str, str] | None:
+    candidate = value.strip()
+    if re.fullmatch(r"[0-9]{1,12}", candidate):
+        return candidate, ""
+    parts = urlsplit(candidate)
+    if parts.scheme != "https" or parts.netloc.lower() != "online.atletika.cz":
+        return None
+    match = re.fullmatch(r"/(vysledky|propozice/propozice|prihlasky/seznam-prihlasek(?:-akce)?)/([0-9]{1,12})/?",
+                         parts.path, re.I)
+    if match is None:
+        return None
+    return match[2], parts.path.rstrip("/") if match[1].casefold().startswith("prihlasky") else ""
+
+
+def fetch_event_link(event_id: str, entry_path: str, day: date) -> tuple[AtletikaEvent, list[JumpRoster]]:
+    event = AtletikaEvent(event_id, day.isoformat(), "", "", entry_path)
+    if entry_path:
+        html = _fetch(f"{BASE_URL}{entry_path}")
+        title = re.search(r"<caption[^>]*>(.*?)</caption>", html, re.I | re.S)
+        rosters = parse_entry_rosters(html)
+    else:
+        html = _fetch(event.url)
+        title = re.search(r"</h1>.*?<h2[^>]*>(.*?)</h2>", html, re.I | re.S)
+        rosters = parse_jump_rosters(html)
+    return AtletikaEvent(event_id, event.date_text, _plain(title[1]) if title else "", "", entry_path), rosters
 
 
 class AtletikaImportDialog(tk.Toplevel):
@@ -169,8 +258,9 @@ class AtletikaImportDialog(tk.Toplevel):
         self.transient(parent)
         self.grab_set()
         self.status = tk.StringVar(self, value=self.tr("wizard.online.loading_events"))
+        self._poll_job: str | None = None
         self._build()
-        self._start(self._load_events, self._events_ready)
+        self._start(lambda: fetch_events(day), self._events_ready)
 
     def _build(self) -> None:
         shell = ttk.Frame(self, padding=16)
@@ -182,6 +272,14 @@ class AtletikaImportDialog(tk.Toplevel):
             self.tree.heading(key, text=self.tr(f"wizard.online.{key}"))
             self.tree.column(key, width=width, minwidth=80, stretch=key != "date")
         self.tree.pack(fill="both", expand=True)
+        direct = ttk.Frame(shell)
+        direct.pack(fill="x", pady=(8, 0))
+        ttk.Label(direct, text=self.tr("wizard.online.direct")).pack(side="left", padx=(0, 6))
+        self.event_link = ttk.Entry(direct)
+        self.event_link.pack(side="left", fill="x", expand=True)
+        self.link_button = ttk.Button(direct, text=self.tr("wizard.online.load_link"), command=self._load_link, state="disabled")
+        self.link_button.pack(side="right", padx=(6, 0))
+        self.event_link.bind("<Return>", lambda _event: self.link_button.invoke())
         footer = ttk.Frame(shell)
         footer.pack(fill="x", pady=(12, 0))
         ttk.Button(footer, text=self.tr("wizard.roster.cancel"), command=self.destroy).pack(side="right")
@@ -189,23 +287,36 @@ class AtletikaImportDialog(tk.Toplevel):
         self.action.pack(side="right", padx=(0, 8))
 
     def _start(self, operation: Callable[[], object], callback: Callable[[object, Exception | None], None]) -> None:
+        responses: Queue[tuple[object, Exception | None]] = Queue(maxsize=1)
+
         def worker() -> None:
             try:
-                result, error = operation(), None
+                responses.put((operation(), None))
             except Exception as exc:
-                result, error = None, exc
-            try:
-                self.after(0, callback, result, error)
-            except tk.TclError:
-                pass
-        Thread(target=worker, name="atletika-import", daemon=True).start()
+                responses.put((None, exc))
 
-    def _load_events(self) -> list[AtletikaEvent]:
-        return fetch_events(self.day)
+        def poll() -> None:
+            self._poll_job = None
+            try:
+                result, error = responses.get_nowait()
+            except Empty:
+                self._poll_job = self.after(50, poll)
+                return
+            callback(result, error)
+
+        Thread(target=worker, name="atletika-import", daemon=True).start()
+        self._poll_job = self.after(50, poll)
+
+    def destroy(self) -> None:
+        if self._poll_job is not None:
+            self.after_cancel(self._poll_job)
+            self._poll_job = None
+        super().destroy()
 
     def _events_ready(self, result: object, error: Exception | None) -> None:
         if not self.winfo_exists():
             return
+        self.link_button.state(["!disabled"])
         if error:
             self.status.set(self.tr("wizard.online.offline"))
             return
@@ -225,21 +336,45 @@ class AtletikaImportDialog(tk.Toplevel):
             return
         event = self.events[int(selection[0])]
         self.action.configure(state="disabled")
+        self.link_button.state(["disabled"])
         self.status.set(self.tr("wizard.online.loading_rosters", name=event.name))
         self._start(lambda: fetch_jump_rosters(event), lambda result, error: self._rosters_ready(event, result, error))
+
+    def _load_link(self) -> None:
+        try:
+            link = _event_link(self.event_link.get())
+        except ValueError:
+            link = None
+        if link is None:
+            self.status.set(self.tr("wizard.online.invalid_link"))
+            return
+        self.action.state(["disabled"])
+        self.link_button.state(["disabled"])
+        self.status.set(self.tr("wizard.online.loading_link"))
+        event_id, entry = link
+        day = self.day
+        fallback = AtletikaEvent(event_id, day.isoformat(), "", "", entry)
+
+        def loaded(result, error):
+            event, rosters = result if result is not None else (fallback, [])
+            self._rosters_ready(event, rosters, error)
+
+        self._start(lambda: fetch_event_link(event_id, entry, day), loaded)
 
     def _rosters_ready(self, event: AtletikaEvent, result: object, error: Exception | None) -> None:
         if not self.winfo_exists():
             return
+        self.link_button.state(["!disabled"])
         if error:
             self.status.set(self.tr("wizard.online.offline"))
-            self.action.configure(state="normal")
+            self.action.configure(state="normal" if self.events or self.rosters else "disabled")
             return
-        self.rosters = list(result or [])
-        if not self.rosters:
+        rosters = list(result or [])
+        if not rosters:
             self.status.set(self.tr("wizard.online.no_long_jump"))
-            self.action.configure(state="normal")
+            self.action.configure(state="normal" if self.events or self.rosters else "disabled")
             return
+        self.rosters = rosters
         if len(self.rosters) == 1:
             self.on_import(event, self.rosters)
             self.destroy()

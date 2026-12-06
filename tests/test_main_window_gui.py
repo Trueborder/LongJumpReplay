@@ -8,6 +8,8 @@ from src.config import MIN_TIMELINE_HEIGHT, AppConfig, load_config, save_config
 from src.i18n import Translator
 from src.main_window import MainWindow
 from src.playback import PlaybackMode
+from src.status_strip import StatusStrip
+from src.theme import LIGHT
 
 
 def test_capture_warning_is_compact_for_the_status_row():
@@ -86,7 +88,7 @@ def test_main_window_closes_from_live_mode(tmp_path):
     assert not app.capture.is_running
 
 
-def test_announcer_helper_and_recording_actions_stay_visible(tmp_path):
+def test_merged_header_and_recording_actions_stay_visible(tmp_path):
     config = AppConfig()
     config.camera.source_type = "synthetic"
     config.camera.width, config.camera.height, config.camera.fps = 320, 180, 60
@@ -106,22 +108,21 @@ def test_announcer_helper_and_recording_actions_stay_visible(tmp_path):
         root.update_idletasks()
         panel_height = app.attempts_panel.winfo_height()
         observed["footer_mapped"] = app.attempts_footer.winfo_ismapped()
-        observed["announcer_mapped"] = app.announcer_frame.winfo_ismapped()
+        observed["header"] = app.competition_strip.winfo_ismapped() and app.timer_frame.winfo_ismapped()
+        observed["on_deck"] = app.rotation_context_var.get()
+        observed["tabs"] = app.side_notebook.tabs()
         observed["footer_bottom"] = app.attempts_footer.winfo_y() + app.attempts_footer.winfo_height()
-        observed["announcer_bottom"] = app.announcer_frame.winfo_y() + app.announcer_frame.winfo_height()
         observed["panel_height"] = panel_height
-        observed["announcer_y"] = app.announcer_frame.winfo_y()
-        observed["footer_y"] = app.attempts_footer.winfo_y()
         app.close()
 
     root.after(700, inspect_and_close)
     root.after(5000, lambda: root.destroy() if root.winfo_exists() else None)
     root.mainloop()
     assert observed["footer_mapped"]
-    assert observed["announcer_mapped"]
+    assert observed["header"]
+    assert "On deck" in observed["on_deck"]
+    assert len(observed["tabs"]) == 3
     assert observed["footer_bottom"] <= observed["panel_height"]
-    assert observed["announcer_bottom"] <= observed["panel_height"]
-    assert observed["announcer_y"] > observed["footer_y"]
     assert not app.capture.is_running
 
 
@@ -567,3 +568,37 @@ def test_settings_restart_waits_for_confirmed_shutdown(monkeypatch, tmp_path):
     root.mainloop()
     assert after_cancel == [True]
     assert launched == [(["--startup-camera-index", "1"], False)]
+
+
+def test_status_strip_aligns_right_and_completes_an_overflow_pass():
+    root = tk.Tk()
+    root.geometry("340x85")
+    metrics = tk.StringVar(value="CAP 120 FPS")
+    message = tk.StringVar(value="Ready")
+    warning = tk.StringVar()
+    strip = StatusStrip(root, LIGHT, metrics, message, warning)
+    strip.pack(fill="x")
+    try:
+        root.update()
+        assert strip.itemcget(strip.message_item, "anchor") == "e"
+        assert strip.coords(strip.message_item)[0] == strip.winfo_width()
+        message.set("A long recording status with a useful detail at the very end. " * 4)
+        assert strip.reading_message
+        strip._cancel()
+        strip._step()
+        assert strip._offset > 0
+        offset = strip._offset
+        metrics.set("CAP 119.9 FPS")
+        assert strip._offset == offset
+        while strip.reading_message:
+            strip._cancel()
+            strip._step()
+        assert strip._offset == strip._overflow
+        strip._cancel()
+        strip._step()
+        assert strip._offset == 0
+        strip.pack_forget()
+        root.update_idletasks()
+        assert not strip.reading_message and strip._job is None
+    finally:
+        root.destroy()

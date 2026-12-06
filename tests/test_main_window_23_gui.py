@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from src.config import AppConfig, save_config
 from src.automatic_takeoff import AdvisoryStatus, AutomaticAdvisory
 from src.main_window import MainWindow
-from src.models import AttemptDecision
+from src.models import AttemptDecision, AttemptState
 from src.playback import PlaybackMode
 
 
@@ -179,8 +179,20 @@ def test_deleting_undecided_attempt_in_strict_mode_leaves_consistent_live_state(
     save_config(config, path)
     monkeypatch.setattr("src.main_window.ask_themed_yes_no", lambda *args, **kwargs: True)
     root = tk.Tk(); app = MainWindow(root, config, path); result = {}
-    root.after(450, app.toggle_freeze)
-    root.after(850, app.delete_current_attempt)
+    def freeze_when_ready():
+        if len(app.buffer) >= 8:
+            app.toggle_freeze()
+            root.after(30, delete_when_ready)
+        else:
+            root.after(30, freeze_when_ready)
+
+    def delete_when_ready():
+        attempt = app.attempts.get_attempt(app.playback.attempt_id or -1)
+        if attempt and attempt.state in {AttemptState.READY, AttemptState.ERROR}:
+            app.delete_current_attempt()
+            inspect()
+        else:
+            root.after(30, delete_when_ready)
 
     def inspect():
         result["attempts"] = app.attempts.attempts()
@@ -189,8 +201,8 @@ def test_deleting_undecided_attempt_in_strict_mode_leaves_consistent_live_state(
         result["athlete"] = app.competition.current_competitor()
         app.close()
 
-    root.after(1100, inspect)
-    root.after(6000, lambda: root.destroy() if root.winfo_exists() else None)
+    root.after(30, freeze_when_ready)
+    root.after(8000, inspect)
     root.mainloop()
     assert result["attempts"] == []
     assert result["mode"].value == "LIVE"
@@ -261,12 +273,13 @@ def test_header_menu_is_static_and_throttles_expensive_redraws(tmp_path):
         for _ in range(5):
             app._tick(); root.update_idletasks()
         assert str(app.file_menu) == menu_id
-        assert str(app.file_menu.cget("background")) == app.palette["surface"]
-        assert str(app.file_menu.cget("activebackground")) == app.palette["selection"]
-        assert "Segoe UI" in str(app.file_menu.cget("font"))
-        app.config.display.theme = "light"; app._apply_theme()
-        assert str(app.file_menu.cget("background")) == app.palette["surface"]
-        assert str(app.file_menu.cget("activebackground")) == app.palette["selection"]
+        native_menu = tk.Menu(root, tearoff=False)
+        app.config.display.theme = "light"
+        app._apply_theme()
+        for option in ("background", "activebackground", "font"):
+            assert app.file_menu.cget(option) == native_menu.cget(option)
+        assert app.competition_menu.index(app._t("wizard.online.button")) >= 0
+        assert app.replay_menu.index(app._t("menu.add_marker")) >= 0
         assert throttled_hz <= 15
         assert throttled_hz <= normal_hz
     finally:

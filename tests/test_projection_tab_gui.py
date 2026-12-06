@@ -207,7 +207,7 @@ def test_auto_verdicts_freeze_without_advancing_until_live_and_allow_correction(
     def advise(attempt, status):
         index = max(0, attempt.freeze_frame_index - 1)
         app._handle_automatic_takeoff_result(attempt.attempt_id, AutomaticAdvisory(
-            status, .9, index, None, None, "test advisory", 0.0,
+            status, .9, index, None, None, "test advisory", 0.0, clear_evidence=True,
         ))
         return index
 
@@ -258,12 +258,13 @@ def test_auto_verdicts_freeze_without_advancing_until_live_and_allow_correction(
     assert observed["assigned"] == 3
     assert observed["manual"] == (PlaybackMode.LIVE, AttemptDecision.VALID)
 
-@pytest.mark.parametrize(("automatic", "judging", "status"), [
-    (False, True, AdvisoryStatus.VALID),
-    (True, False, AdvisoryStatus.FOUL),
-    (True, True, AdvisoryStatus.REVIEW),
+@pytest.mark.parametrize(("automatic", "judging", "status", "clear_evidence"), [
+    (False, True, AdvisoryStatus.VALID, True),
+    (True, False, AdvisoryStatus.FOUL, True),
+    (True, True, AdvisoryStatus.REVIEW, False),
+    (True, True, AdvisoryStatus.FOUL, False),
 ])
-def test_auto_detect_freezes_even_without_an_official_verdict(tmp_path, automatic, judging, status):
+def test_auto_detect_freezes_even_without_an_official_verdict(tmp_path, automatic, judging, status, clear_evidence):
     root, app = _window(tmp_path)
     app.config.takeoff_assist.automatic_verdicts = automatic
     app.config.competition.decision_controls_enabled = judging
@@ -279,7 +280,7 @@ def test_auto_detect_freezes_even_without_an_official_verdict(tmp_path, automati
         app._latest_automatic_pin_id = attempt.attempt_id
         app._automatic_analysis_ids.add(attempt.attempt_id)
         app._handle_automatic_takeoff_result(attempt.attempt_id, AutomaticAdvisory(
-            status, .9, attempt.freeze_frame_index, None, None, "test advisory", 0.0,
+            status, .9, attempt.freeze_frame_index, None, None, "test advisory", 0.0, clear_evidence=clear_evidence,
         ))
         attempt = app.attempts.get_attempt(attempt.attempt_id)
         results.append((app.playback.mode, attempt.decision, attempt.automatic_advisory))

@@ -190,7 +190,7 @@ class CompetitionWizard(tk.Toplevel):
         self.field_widgets["competition_date"] = event_date
         ttk.Button(
             details, text=self.tr("wizard.online.button"), style="Secondary.TButton",
-            command=self._open_atletika_import,
+            command=self.open_atletika_import,
         ).grid(row=1, column=1, sticky="e", pady=(10, 0))
         ttk.Label(details, text=self.tr("wizard.online.hint"), style="Muted.TLabel").grid(
             row=2, column=1, sticky="w", pady=(7, 0),
@@ -203,7 +203,7 @@ class CompetitionWizard(tk.Toplevel):
             selected = self.model.template == template
             ttk.Button(card, text=self.tr("wizard.template.selected") if selected else self.tr("wizard.template.choose"), style="Primary.TButton" if selected else "Secondary.TButton", command=lambda value=template: self._choose_template(value)).pack(anchor="e")
 
-    def _open_atletika_import(self) -> None:
+    def open_atletika_import(self) -> None:
         try:
             selected_date = date.fromisoformat(str(self.vars["competition_date"].get()).strip())
         except ValueError:
@@ -228,7 +228,8 @@ class CompetitionWizard(tk.Toplevel):
                     continue
                 identities[roster.group].add(identity)
                 imported[roster.group].append(AthleteContext(**asdict(athlete)))
-        self.vars["competition_name"].set(event.name)
+        if event.name:
+            self.vars["competition_name"].set(event.name)
         for group, athletes in imported.items():
             if not athletes:
                 continue

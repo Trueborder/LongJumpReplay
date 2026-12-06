@@ -67,7 +67,7 @@ class CompetitionBoard(ttk.Frame):
         self._cell_boxes: list[tuple[int, int, int, int, int, int]] = []
         self._cell_items: dict[tuple[int, int], tuple[int, str]] = {}
         self._cell_positions: dict[tuple[int, int], tuple[int, int]] = {}
-        self._cell_grid: list[list[tuple[int, int]]] = []
+        self._cell_grid: list[list[tuple[int, int] | None]] = []
         self._focused_cell: tuple[int, int] | None = None
         self._focused_group = ""
         self._pulse_started = 0.0
@@ -190,7 +190,7 @@ class CompetitionBoard(ttk.Frame):
 
         finalists = set(config.finalist_numbers_by_group.get(self._group, []))
         for athlete in range(1, count + 1):
-            grid_row: list[tuple[int, int]] = []
+            grid_row: list[tuple[int, int] | None] = []
             y0 = header_h + (athlete - 1) * row_h
             active_row = athlete == self._active_athlete
             row_fill = p["selection"] if active_row else p["surface"]
@@ -203,7 +203,11 @@ class CompetitionBoard(ttk.Frame):
                 athlete_qualification = int(config.attempts_overrides.get(f"{self._group}:{athlete}", config.default_attempts_per_competitor))
                 attempt_no = col if not is_final_cell else athlete_qualification + (col - qualification_cols)
                 eligible = (col <= athlete_qualification) if not is_final_cell else athlete in finalists
-                attempt = by_key.get((athlete, attempt_no))
+                attempt = by_key.get((athlete, attempt_no)) if eligible else None
+                if attempt and (attempt.competition_phase == "final") != is_final_cell:
+                    attempt = None
+                final_started = config.final_round_started_by_group.get(self._group, False)
+                editable = eligible and bool(final_started) == is_final_cell
                 decision = attempt.decision if attempt else None
                 fill = p["surface2"] if eligible else p["bg"]
                 if decision is AttemptDecision.VALID:
@@ -215,7 +219,7 @@ class CompetitionBoard(ttk.Frame):
                 elif decision is not None:
                     fill = p["pending_soft"]
                 cell = (athlete, attempt_no)
-                focused = self._focused_group == self._group and self._focused_cell == cell
+                focused = (editable or attempt is not None) and self._focused_group == self._group and self._focused_cell == cell
                 reviewing = attempt is not None and attempt.attempt_id == self._review_attempt_id
                 active = reviewing or (self._focused_cell is None and athlete == self._active_athlete and attempt_no == self._active_attempt)
                 outline = p["warning"] if reviewing else p["accent_hover"] if focused else p["accent"] if active else p["border"]
@@ -237,11 +241,13 @@ class CompetitionBoard(ttk.Frame):
                         x0 + cell_w / 2, y0 + row_h / 2, text=value or symbol,
                         fill=p["text"] if eligible else p["muted"], font=("Segoe UI Semibold", 10),
                     )
-                self._cell_boxes.append((x0, y0, x0 + cell_w, y0 + row_h, athlete, attempt_no))
-                self._cell_items[cell] = (rectangle, fill)
-                self._cell_positions[cell] = (athlete - 1, col - 1)
-                grid_row.append(cell)
-                if eligible:
+                selectable = editable or attempt is not None
+                grid_row.append(cell if selectable else None)
+                if selectable:
+                    self._cell_boxes.append((x0, y0, x0 + cell_w, y0 + row_h, athlete, attempt_no))
+                    self._cell_items[cell] = (rectangle, fill)
+                    self._cell_positions[cell] = (athlete - 1, col - 1)
+                if editable:
                     self._editable_cells.add(cell)
                 if attempt:
                     self._cell_attempts[(athlete, attempt_no)] = attempt.attempt_id
@@ -331,22 +337,34 @@ class CompetitionBoard(ttk.Frame):
         if self.on_select_cell:
             self.on_select_cell(*hit)
 
+    def _navigation_cell(self) -> tuple[int, int] | None:
+        if self._focused_cell in self._cell_positions:
+            return self._focused_cell
+        active = (self._active_athlete, self._active_attempt)
+        if active in self._cell_positions:
+            return active
+        return next(iter(self._cell_positions), None)
+
     def activate_focused(self, _event=None) -> str:
-        if self._focused_cell is not None:
-            self._activate_cell(self._focused_cell)
+        cell = self._navigation_cell()
+        if cell is not None:
+            self._activate_cell(cell)
         return "break"
 
     def move_focus(self, dx: int, dy: int) -> str:
-        if not self._cell_grid:
+        current = self._navigation_cell()
+        if current is None or not (dx or dy):
             return "break"
-        current = self._focused_cell
-        if current not in self._cell_positions:
-            active = (self._active_athlete, self._active_attempt)
-            current = active if active in self._cell_positions else self._cell_grid[0][0]
         row, column = self._cell_positions[current]
-        row = max(0, min(len(self._cell_grid) - 1, row + dy))
-        column = max(0, min(len(self._cell_grid[row]) - 1, column + dx))
-        self.focus_cell(self._cell_grid[row][column])
+        row += dy
+        column += dx
+        while 0 <= row < len(self._cell_grid) and 0 <= column < len(self._cell_grid[row]):
+            candidate = self._cell_grid[row][column]
+            if candidate is not None:
+                self.focus_cell(candidate)
+                break
+            row += dy
+            column += dx
         return "break"
 
     def _ensure_cell_visible(self, cell: tuple[int, int]) -> None:

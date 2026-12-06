@@ -54,6 +54,7 @@ class AutomaticAdvisory:
     elapsed_ms: float
     engine: str = "temporal-classical-v1"
     reason_key: str = ""
+    clear_evidence: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -317,6 +318,7 @@ def analyse_attempt(packets: Sequence[FramePacket], target_timestamp_ns: int,
             status, confidence, frame_index, None, None, reason,
             (time.perf_counter() - started) * 1000, engine="planted-shoe-line-side-v2",
             reason_key=reason_key,
+            clear_evidence=status is not AdvisoryStatus.REVIEW,
         )
 
     if calibration.visible_board_only:
@@ -397,6 +399,7 @@ def analyse_attempt(packets: Sequence[FramePacket], target_timestamp_ns: int,
                 AdvisoryStatus.FOUL, confidence, verdict_index, item.signed_clearance_cm,
                 item.uncertainty_cm,
                 "The sole edge crossed the calibrated foul plane in consecutive frames.", elapsed,
+                clear_evidence=len(over) == len(measurements) and all(not row[2] for row in over),
             )
     if len(clear) >= 3 and len(clear) == len(measurements):
         index, item, _clipped = min(clear, key=lambda row: row[1].signed_clearance_cm)
@@ -409,6 +412,7 @@ def analyse_attempt(packets: Sequence[FramePacket], target_timestamp_ns: int,
                 AdvisoryStatus.VALID, confidence, verdict_index, item.signed_clearance_cm,
                 item.uncertainty_cm,
                 "The complete visible sole stayed behind the calibrated foul plane.", elapsed,
+                clear_evidence=True,
             )
     nearest = min(measurements, key=lambda row: abs(row[1].signed_clearance_cm))
     return AutomaticAdvisory(

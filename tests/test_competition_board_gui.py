@@ -25,7 +25,7 @@ def _attempt(athlete: int, number: int, attempt_id: int, decision: AttemptDecisi
     )
 
 
-def test_every_board_cell_is_clickable_and_recordings_open_on_one_click():
+def test_board_only_selects_open_cells_and_recordings_open_on_one_click():
     root = tk.Tk()
     ThemeManager(root).apply("dark")
     opened: list[int] = []
@@ -60,7 +60,7 @@ def test_every_board_cell_is_clickable_and_recordings_open_on_one_click():
 
     try:
         cells = {(athlete, attempt): (x0, y0, x1, y1) for x0, y0, x1, y1, athlete, attempt in board._cell_boxes}
-        assert set(cells) == {(1, 1), (1, 2), (1, 3), (2, 1), (2, 2), (2, 3)}
+        assert set(cells) == {(1, 1), (1, 2), (2, 1), (2, 2)}
         for cell, (x0, y0, x1, y1) in cells.items():
             assert board._hit((x0 + x1) // 2, (y0 + y1) // 2) == cell
 
@@ -84,14 +84,10 @@ def test_every_board_cell_is_clickable_and_recordings_open_on_one_click():
         board._animate_focus()
         assert board.canvas.itemcget(light_rectangle, "outline") == LIGHT["accent_hover"]
 
-        # Even a visually disabled cell emits its exact hit target; the session
-        # layer remains responsible for enforcing competition eligibility.
-        x0, y0, x1, y1 = cells[(2, 3)]
-        board.canvas.event_generate("<Button-1>", x=(x0 + x1) // 2, y=(y0 + y1) // 2)
-        root.update()
+        assert (2, 3) not in board._cell_positions
+        assert not board._prepare_context_cell((1, 3))
         assert opened == [101, 102, 201, 202]
-        assert selected == [(2, 3)]
-        assert board._focused_cell == (2, 3)
+        assert selected == []
 
         board.focus_cell((1, 1))
         assert board.move_focus(1, 0) == "break"
@@ -115,6 +111,8 @@ def test_every_board_cell_is_clickable_and_recordings_open_on_one_click():
         board._context_edit_measurement()
         assert measured == [102]
 
+        config.final_round_started_by_group["Boys"] = True
+        board.set_data(config, "Boys", recorded, 1, 3)
         assert board._prepare_context_cell((1, 3))
         assert board._context_attempt_id is None
         assert board._context_cell == (1, 3)
@@ -124,5 +122,27 @@ def test_every_board_cell_is_clickable_and_recordings_open_on_one_click():
         board._context_delete()
         assert marked_empty == [(1, 3, AttemptDecision.FOUL)]
         assert deleted == [202]
+    finally:
+        root.destroy()
+
+
+def test_vertical_navigation_stays_in_final_round_across_unequal_attempt_limits():
+    root = tk.Tk()
+    ThemeManager(root).apply("dark")
+    board = CompetitionBoard(root, DARK, lambda *_: None, lambda *_: None, lambda *_: None)
+    board.pack(fill="both", expand=True)
+    config = CompetitionConfig(
+        boys_competitors=3, girls_enabled=False, default_attempts_per_competitor=3,
+        attempts_overrides={"Boys:1": 1, "Boys:3": 2}, final_round_enabled=True, final_attempts=2,
+        finalist_numbers_by_group={"Boys": [1, 3]}, final_round_started_by_group={"Boys": True},
+    )
+    try:
+        board.set_data(config, "Boys", [], 1, 2)
+        root.update_idletasks()
+        board.focus_cell((1, 2))
+        board.move_focus(0, 1)
+        assert board._focused_cell == (3, 3)
+        board.move_focus(0, -1)
+        assert board._focused_cell == (1, 2)
     finally:
         root.destroy()

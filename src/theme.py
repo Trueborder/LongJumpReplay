@@ -690,11 +690,4 @@ class ThemeManager:
         self.root.option_add("*Listbox.foreground", p["text"])
         self.root.option_add("*Listbox.selectBackground", p["selection"])
         self.root.option_add("*Listbox.selectForeground", p["text"])
-        self.root.option_add("*Menu.background", p["surface"])
-        self.root.option_add("*Menu.foreground", p["text"])
-        self.root.option_add("*Menu.activeBackground", p["selection"])
-        self.root.option_add("*Menu.activeForeground", p["text"])
-        self.root.option_add("*Menu.disabledForeground", p["muted"])
-        self.root.option_add("*Menu.selectColor", p["accent"])
-        self.root.option_add("*Menu.font", ("Segoe UI", 10))
         return p

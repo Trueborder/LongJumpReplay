@@ -70,7 +70,7 @@ def test_using_saved_points_still_previews_and_preserves_saved_side():
     wizard = BoardCalibrationWizard(root, DARK, "cs", frame, (.2, .2, .6, .6), "camera", previous, band,
                                     lambda calibration, _area: confirmed.append(calibration), lambda: None)
     root.update()
-    wizard.use_saved_button.invoke()
+    wizard.preview_button.invoke()
     assert confirmed == []
     assert wizard.canvas.find_withtag("calibration.foul_side")
     wizard.confirm_button.invoke()

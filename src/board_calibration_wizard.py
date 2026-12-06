@@ -88,6 +88,8 @@ class BoardCalibrationWizard:
         self._detect_generation = 0
         self._detect_queue: Queue[tuple[int, object]] = Queue()
         self._photo: ImageTk.PhotoImage | None = None
+        self._photo_key = None
+        self._poll_job = None
         self._bounds = (0.0, 0.0, 1.0, 1.0)
 
         self.window = tk.Toplevel(master)
@@ -95,15 +97,19 @@ class BoardCalibrationWizard:
         self.window.title(self.t("calibration.wizard_title"))
         self.window.transient(master)
         self.window.geometry("1040x720")
-        self.window.minsize(820, 600)
+        self.window.minsize(680, 500)
         self.window.protocol("WM_DELETE_WINDOW", self.skip)
+        self.window.bind("<Escape>", lambda _event: self.skip())
+        self.window.bind("<Return>", self._accept_stage)
         self.window.columnconfigure(0, weight=1)
         self.window.rowconfigure(1, weight=1)
 
         header = ttk.Frame(self.window, style="Panel.TFrame", padding=(16, 13))
         header.grid(row=0, column=0, sticky="ew")
-        ttk.Label(header, text=self.t("calibration.wizard_heading"), style="Title.TLabel").pack(anchor="w")
-        ttk.Label(header, text=self.t("calibration.wizard_help"), style="Muted.TLabel", wraplength=900).pack(anchor="w", pady=(4, 0))
+        self.stage_var = tk.StringVar(value=self.t("calibration.stage_points"))
+        self.stage_help_var = tk.StringVar(value=self.t("calibration.points_help"))
+        ttk.Label(header, textvariable=self.stage_var, style="DialogTitle.TLabel").pack(anchor="w")
+        ttk.Label(header, textvariable=self.stage_help_var, style="Muted.TLabel", wraplength=620).pack(anchor="w", pady=(4, 0))
 
         self.canvas = tk.Canvas(self.window, bg=palette["video"], highlightthickness=1, highlightbackground=palette["border"])
         self.canvas.grid(row=1, column=0, sticky="nsew", padx=16)
@@ -114,33 +120,35 @@ class BoardCalibrationWizard:
 
         footer = ttk.Frame(self.window, style="Panel.TFrame", padding=(16, 12))
         footer.grid(row=2, column=0, sticky="ew")
-        footer.columnconfigure(0, weight=1)
         self.status_var = tk.StringVar(value="")
-        ttk.Label(footer, textvariable=self.status_var, style="Status.TLabel", wraplength=265).grid(
-            row=0, column=0, sticky="w", pady=(0, 8),
-        )
-        self.progress = ttk.Progressbar(footer, mode="indeterminate", length=260, style="Modal.Horizontal.TProgressbar")
-        self.progress.grid(row=1, column=0, sticky="w")
-        self.progress.grid_remove()
+        ttk.Label(footer, textvariable=self.status_var, style="Status.TLabel", wraplength=620).pack(anchor="w")
+        self.progress = ttk.Progressbar(footer, mode="indeterminate", length=180, style="Modal.Horizontal.TProgressbar")
         actions = ttk.Frame(footer, style="Panel.TFrame")
-        actions.grid(row=0, column=1, rowspan=2, sticky="e")
-        self.detect_button = ttk.Button(actions, text=self.t("calibration.detect_again"), command=self.detect)
-        self.detect_button.pack(side="left", padx=(0, 6))
-        self.current_frame_button = ttk.Button(actions, text=self.t("calibration.use_current_frame"), command=self.use_current_frame)
-        self.current_frame_button.pack(side="left", padx=(0, 6))
-        if self.current_frame_provider is None:
-            self.current_frame_button.state(["disabled"])
-        self.reset_button = ttk.Button(actions, text=self.t("calibration.reset_previous"), command=self.reset_previous)
-        self.reset_button.pack(side="left", padx=(0, 6))
-        self.preview_button = ttk.Button(actions, text=self.t("calibration.preview"), style="Primary.TButton", command=self.preview)
-        self.preview_button.pack(side="left", padx=(0, 6))
-        self.skip_button = ttk.Button(actions, text=self.t("calibration.skip"), command=self.skip)
-        self.skip_button.pack(side="left")
+        self.actions = actions
+        actions.pack(fill="x", pady=(8, 0))
+        self.layer = tk.StringVar(value="board")
+        self.layer_controls = ttk.Frame(actions, style="Panel.TFrame")
+        self.layer_controls.pack(side="left")
+        for value, key in (("board", "calibration.board_handles"), ("foul", "calibration.line_handles")):
+            ttk.Radiobutton(self.layer_controls, text=self.t(key), value=value, variable=self.layer,
+                            command=self._render).pack(side="left", padx=(0, 6))
+
+        self.tools_button = ttk.Menubutton(actions, text=self.t("calibration.tools"))
+        self.tools_button.pack(side="left")
+        self.tools_menu = tk.Menu(self.tools_button, tearoff=False)
+        self.tools_button.configure(menu=self.tools_menu)
+        self.tools_menu.add_command(label=self.t("calibration.detect_again"), command=self.detect)
+        self.tools_menu.add_command(label=self.t("calibration.use_current_frame"), command=self.use_current_frame,
+                                    state="normal" if current_frame_provider else "disabled")
+        self.tools_menu.add_command(label=self.t("calibration.reset_previous"), command=self.reset_previous,
+                                    state="normal" if previous else "disabled")
+        self.btn_cancel = ttk.Button(actions, text=self.t("calibration.cancel"), command=self.skip)
+        self.btn_cancel.pack(side="right")
+        self.preview_button = ttk.Button(actions, text=self.t("calibration.next_sides"), style="Primary.TButton", command=self.preview)
+        self.preview_button.pack(side="right", padx=(0, 6))
         self.back_button = ttk.Button(actions, text=self.t("calibration.back_edit"), command=self.edit)
         self.swap_sides_button = ttk.Button(actions, text=self.t("calibration.swap_sides"), command=self.swap_sides)
-        self.confirm_button = ttk.Button(actions, text=self.t("calibration.confirm"), style="Primary.TButton", command=self.confirm)
-        self.use_saved_button = ttk.Button(actions, text=self.t("judge.use_saved_calibration"),
-                                           style="Primary.TButton", command=self._use_saved)
+        self.confirm_button = ttk.Button(actions, text=self.t("calibration.save"), style="Primary.TButton", command=self.confirm)
 
         if previous is not None:
             scale = np.asarray(self.frame_size, np.float32)
@@ -152,26 +160,23 @@ class BoardCalibrationWizard:
                 self.foul_area = [tuple(map(float, point)) for point in np.asarray(foul_band_from_line(line, self.frame_size)) * scale]
             self._previous_board = list(self.board)
             self._previous_foul_area = list(self.foul_area)
-            if len(self.previous_foul_area) == 4:
-                self.use_saved_button.pack(side="left", padx=(0, 6), before=self.preview_button)
             self.status_var.set(self.t("calibration.confirm_previous"))
             self._render()
         else:
-            self.reset_button.state(["disabled"])
             self.detect()
 
-        self.window.after(40, self._poll_detection)
+        self._poll_job = self.window.after(40, self._poll_detection)
 
     def detect(self) -> None:
-        self.use_saved_button.pack_forget()
         self._detect_generation += 1
         generation = self._detect_generation
-        self.progress.grid()
+        self.progress.pack(anchor="w", before=self.actions)
         self.progress.start(12)
-        self.detect_button.state(["disabled"])
+        self.tools_menu.entryconfigure(0, state="disabled")
         self.preview_button.state(["disabled"])
         self.status_var.set(self.t("calibration.detecting"))
         frame, roi = self.frame.copy(), self.roi
+        results = self._detect_queue
 
         def worker() -> None:
             try:
@@ -188,7 +193,7 @@ class BoardCalibrationWizard:
                 payload: object = (board, band, partial is not None)
             except (ValueError, cv2.error) as error:
                 payload = error
-            self._detect_queue.put((generation, payload))
+            results.put((generation, payload))
 
         Thread(target=worker, name="startup-board-calibration", daemon=True).start()
 
@@ -200,8 +205,8 @@ class BoardCalibrationWizard:
                 generation, payload = self._detect_queue.get_nowait()
                 if generation != self._detect_generation:
                     continue
-                self.progress.stop(); self.progress.grid_remove()
-                self.detect_button.state(["!disabled"]); self.preview_button.state(["!disabled"])
+                self.progress.stop(); self.progress.pack_forget()
+                self.tools_menu.entryconfigure(0, state="normal"); self.preview_button.state(["!disabled"])
                 if isinstance(payload, Exception):
                     self._safe_guess()
                     self.status_var.set(self.t("calibration.board_not_found"))
@@ -223,7 +228,7 @@ class BoardCalibrationWizard:
                 self._render()
         except Empty:
             pass
-        self.window.after(40, self._poll_detection)
+        self._poll_job = self.window.after(40, self._poll_detection)
 
     def _safe_guess(self) -> None:
         width, height = self.frame_size
@@ -244,6 +249,11 @@ class BoardCalibrationWizard:
 
     def reset_previous(self) -> None:
         if self._previous_board and self._previous_foul_area:
+            self._detect_generation += 1
+            self.progress.stop()
+            self.progress.pack_forget()
+            self.tools_menu.entryconfigure(0, state="normal")
+            self.preview_button.state(["!disabled"])
             self.board = list(self._previous_board)
             self.foul_area = list(self._previous_foul_area)
             self.legal_side_flipped = self.previous.legal_side_flipped if self.previous else False
@@ -261,7 +271,6 @@ class BoardCalibrationWizard:
         if frame is None or frame.ndim != 3 or frame.size == 0:
             self.status_var.set(self.t("calibration.current_frame_unavailable"))
             return
-        self.use_saved_button.pack_forget()
 
         old_width, old_height = self.frame_size
         new_height, new_width = frame.shape[:2]
@@ -276,8 +285,8 @@ class BoardCalibrationWizard:
 
         # Invalidate any detection still running against the previous frame.
         self._detect_generation += 1
-        self.progress.stop(); self.progress.grid_remove()
-        self.detect_button.state(["!disabled"]); self.preview_button.state(["!disabled"])
+        self.progress.stop(); self.progress.pack_forget()
+        self.tools_menu.entryconfigure(0, state="normal"); self.preview_button.state(["!disabled"])
         self.board = rescale(self.board)
         self.foul_area = rescale(self.foul_area)
         self._previous_board = rescale(self._previous_board)
@@ -306,8 +315,11 @@ class BoardCalibrationWizard:
         scale = min((cw - 16) / self.frame_size[0], (ch - 16) / self.frame_size[1])
         rw, rh = max(1, int(self.frame_size[0] * scale)), max(1, int(self.frame_size[1] * scale))
         left, top = (cw - rw) / 2, (ch - rh) / 2
-        shown = cv2.resize(self.frame, (rw, rh), interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR)
-        self._photo = ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(shown, cv2.COLOR_BGR2RGB)))
+        photo_key = (id(self.frame), rw, rh)
+        if photo_key != self._photo_key:
+            shown = cv2.resize(self.frame, (rw, rh), interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR)
+            self._photo = ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(shown, cv2.COLOR_BGR2RGB)))
+            self._photo_key = photo_key
         self.canvas.create_image(left, top, image=self._photo, anchor="nw")
         self._bounds = (left, top, left + rw, top + rh)
         boundary = None
@@ -321,7 +333,7 @@ class BoardCalibrationWizard:
                 boundary = outline[:-2] if len(outline) > 4 else line
             coords = [value for point in outline for value in self._frame_to_canvas(point)]
             self.canvas.create_polygon(*coords, outline=colour, fill="", width=1 if calibration else 2)
-            if calibration is None:
+            if calibration is None and self.layer.get() == layer:
                 for index, point in enumerate(points):
                     x, y = self._frame_to_canvas(point)
                     self.canvas.create_oval(x - 6, y - 6, x + 6, y + 6, fill=colour, outline="#111722", width=1)
@@ -355,20 +367,18 @@ class BoardCalibrationWizard:
             self.canvas.tag_lower(backing, label)
 
     def _press(self, event) -> str:
-        if self._preview_calibration is not None:
+        if self._preview_calibration is not None or self.preview_button.instate(["disabled"]):
             return "break"
         point = self._canvas_to_frame(event.x, event.y)
         if point is None:
             return "break"
-        nearest: tuple[float, str, int] | None = None
-        for layer, points in (("board", self.board), ("foul", self.foul_area)):
-            for index, existing in enumerate(points):
-                distance = float(np.linalg.norm(np.asarray(existing) - np.asarray(point)))
-                candidate = (distance, layer, index)
-                if nearest is None or candidate < nearest:
-                    nearest = candidate
-        if nearest is not None and nearest[0] <= max(18.0, self.frame_size[0] * .025):
-            self._drag_layer, self._drag_index = nearest[1], nearest[2]
+        layer = self.layer.get()
+        points = self.board if layer == "board" else self.foul_area
+        if points:
+            distance, index = min((float(np.linalg.norm(np.asarray(existing) - point)), i)
+                                  for i, existing in enumerate(points))
+            if distance <= max(18.0, self.frame_size[0] * .025):
+                self._drag_layer, self._drag_index = layer, index
         return "break"
 
     def _drag(self, event) -> str:
@@ -379,7 +389,6 @@ class BoardCalibrationWizard:
             return "break"
         points = self.board if self._drag_layer == "board" else self.foul_area
         points[self._drag_index] = point
-        self.use_saved_button.pack_forget()
         self._render()
         return "break"
 
@@ -387,11 +396,22 @@ class BoardCalibrationWizard:
         self._drag_layer, self._drag_index = "", None
         return "break"
 
-    def preview(self, calibration: ProjectionCalibration | None = None) -> None:
-        if len(self.board) != 4 or len(self.foul_area) != 4:
+    def _accept_stage(self, _event) -> str:
+        if self._preview_calibration is not None:
+            self.confirm()
+        elif not self.preview_button.instate(["disabled"]):
+            self.preview()
+        return "break"
+
+    def preview(self) -> None:
+        if len(self.board) != 4 or len(self.foul_area) != 4 or self.preview_button.instate(["disabled"]):
             return
         try:
-            if calibration is None:
+            order_board_corners(self.board)
+            order_board_corners(self.foul_area)
+            if self.previous and self.previous_foul_area and self.board == self._previous_board and self.foul_area == self._previous_foul_area:
+                calibration = self.previous
+            else:
                 foul_line = foul_line_from_area_px(self.foul_area, self.board)
                 calibration = create_projection_calibration(
                     self.board, foul_line, self.frame_size, self.camera_signature, self.previous,
@@ -402,12 +422,15 @@ class BoardCalibrationWizard:
             self.status_var.set(self.t("calibration.invalid"))
             return
         self._preview_calibration = calibration
-        self.use_saved_button.pack_forget()
-        self.detect_button.pack_forget(); self.current_frame_button.pack_forget(); self.reset_button.pack_forget(); self.preview_button.pack_forget(); self.skip_button.pack_forget()
+        self.layer_controls.pack_forget()
+        self.tools_button.pack_forget()
+        self.preview_button.pack_forget()
         self.back_button.pack(side="left", padx=(0, 6))
-        self.swap_sides_button.pack(side="left", padx=(0, 6))
-        self.confirm_button.pack(side="left")
-        self.status_var.set(self.t("calibration.preview_help"))
+        self.swap_sides_button.pack(side="left")
+        self.confirm_button.pack(side="right", padx=(0, 6))
+        self.stage_var.set(self.t("calibration.stage_sides"))
+        self.stage_help_var.set(self.t("calibration.preview_help"))
+        self.status_var.set("")
         self._render()
 
     def swap_sides(self) -> None:
@@ -418,23 +441,16 @@ class BoardCalibrationWizard:
 
     def edit(self) -> None:
         self._preview_calibration = None
-        self.back_button.pack_forget(); self.swap_sides_button.pack_forget(); self.confirm_button.pack_forget()
-        self.detect_button.pack(side="left", padx=(0, 6)); self.current_frame_button.pack(side="left", padx=(0, 6)); self.reset_button.pack(side="left", padx=(0, 6)); self.preview_button.pack(side="left", padx=(0, 6)); self.skip_button.pack(side="left")
-        self.status_var.set(self.t("calibration.adjust_points"))
+        self.back_button.pack_forget()
+        self.swap_sides_button.pack_forget()
+        self.confirm_button.pack_forget()
+        self.layer_controls.pack(side="left")
+        self.tools_button.pack(side="left")
+        self.preview_button.pack(side="right", padx=(0, 6))
+        self.stage_var.set(self.t("calibration.stage_points"))
+        self.stage_help_var.set(self.t("calibration.points_help"))
+        self.status_var.set("")
         self._render()
-
-    def _use_saved(self) -> None:
-        if self.previous is not None and len(self.previous_foul_area) == 4:
-            try:
-                order_board_corners(self._previous_board)
-                order_board_corners(self._previous_foul_area)
-                if np.linalg.norm(np.diff(np.asarray(self.previous.foul_line), axis=0)) < 1e-6:
-                    raise ValueError("Degenerate foul line")
-            except ValueError:
-                self.use_saved_button.pack_forget()
-                self.status_var.set(self.t("calibration.invalid"))
-                return
-            self.preview(self.previous)
 
     def confirm(self) -> None:
         calibration = self._preview_calibration
@@ -453,6 +469,9 @@ class BoardCalibrationWizard:
         self._closed = True
         self._detect_generation += 1
         self.progress.stop()
+        if self._poll_job is not None:
+            self.window.after_cancel(self._poll_job)
+            self._poll_job = None
         try:
             self.window.destroy()
         finally:

@@ -79,6 +79,7 @@ def _shoe(toe):
 def test_foul_area_confirms_shoe_contact_across_adjacent_frames(monkeypatch) -> None:
     result = _analyse_shoe(monkeypatch, {12: _shoe(149), 13: _shoe(149)}, reverse_area=True)
     assert result.status is AdvisoryStatus.FOUL
+    assert result.clear_evidence
     assert result.frame_index == 12
 
 
@@ -105,6 +106,7 @@ def test_empty_strip_shadow_or_single_codec_fragment_requires_review(monkeypatch
     for changes in ({}, {12: shadow, 13: shadow}, {12: _shoe(149)}):
         result = _analyse_shoe(monkeypatch, changes)
         assert result.status is AdvisoryStatus.REVIEW
+        assert not result.clear_evidence
         assert result.frame_index == 12
 
 

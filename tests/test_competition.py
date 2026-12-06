@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import time
 
-from src.competition import CompetitionSession
+from src.competition import CompetitionSession, RosterAssignment
 from src.config import CompetitionConfig
 from src.models import AttemptDecision, AttemptSession
 
@@ -58,3 +58,14 @@ def test_competition_can_be_disabled():
     session = CompetitionSession(config)
     assert session.assignment_for_current([]) is None
     assert session.advance([]) is None
+
+
+def test_advance_uses_completed_cell_when_a_later_attempt_is_already_recorded():
+    session = CompetitionSession(CompetitionConfig(
+        boys_competitors=3, girls_enabled=False, default_attempts_per_competitor=2,
+    ))
+    recordings = [attempt("Boys", 1, 2), attempt("Boys", 1, 1)]
+    completed = RosterAssignment("Boys", 1, 1, "qualification")
+    expected = RosterAssignment("Boys", 2, 1, "qualification")
+    assert session.advance(recordings, completed) == expected
+    assert session.assignment_for_current(recordings) == expected

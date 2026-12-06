@@ -1,5 +1,6 @@
 from datetime import date
 
+from src import atletika_online
 from src.atletika_online import parse_calendar_events, parse_jump_rosters
 
 
@@ -35,3 +36,39 @@ def test_long_jump_parser_maps_categories_and_keeps_names_and_clubs() -> None:
     assert rosters[0].athletes[0].name == "Jan Novák"
     assert rosters[0].athletes[0].club == "AC Praha"
     assert rosters[0].athletes[0].external_id == "1001"
+
+def test_fetch_rosters_uses_calendar_entry_link_when_results_are_missing(monkeypatch):
+    entries = """
+    <table id="dataTable"><thead><tr>
+      <th>Kat.</th><th>Disciplína</th><th>SČ</th><th>Jméno</th><th>Příslušnost</th>
+    </tr></thead><tbody>
+    <tr><td>Žky</td><td>skok daleký</td><td>25</td>
+      <td><a href="/vysledky-atleta/2026/10001">Jana Nová</a></td><td>AC Test</td></tr>
+    <tr><td>Žci</td><td>Výška</td><td>50</td><td>Jan Nový</td><td>AC Test</td></tr>
+    </tbody></table>
+    """
+    calendar = """
+    <li class="results__row"><span class="results__date">15. 09. 2026</span>
+      <span class="results__info"><strong>City jumps</strong></span>
+      <a href="/prihlasky/seznam-prihlasek-akce/321">Entries</a>
+      <a href="/vysledky/123">Results</a>
+    </li>
+    """
+    def fetch(url):
+        return entries if url.endswith("/321") else ""
+    monkeypatch.setattr(atletika_online, "_fetch", fetch)
+    [event] = parse_calendar_events(calendar, date(2026, 9, 15))
+    [roster] = atletika_online.fetch_jump_rosters(event)
+    [athlete] = roster.athletes
+    assert (event.event_id, roster.group, athlete.category, athlete.bib, athlete.external_id) == (
+        "123", "Girls", "Žky", "25", "10001",
+    )
+
+
+def test_direct_import_accepts_only_event_links_and_ids():
+    assert atletika_online._event_link("90886") == ("90886", "")
+    assert atletika_online._event_link("https://online.atletika.cz/Vysledky/90886") == ("90886", "")
+    assert atletika_online._event_link(
+        "https://online.atletika.cz/prihlasky/seznam-prihlasek/92234"
+    ) == ("92234", "/prihlasky/seznam-prihlasek/92234")
+    assert atletika_online._event_link("https://online.atletika.cz.example.org/vysledky/90886") is None
