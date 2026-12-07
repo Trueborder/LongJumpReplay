@@ -1,5 +1,11 @@
 # LongJumpReplay changelog
 
+## 6.2.13 - 2026-12-07
+
+- Keeps the activation QR code visible while the approval page is open.
+- Improves activation window sizing and keyboard access on smaller screens.
+- Highlights QR activation while keeping the familiar activation layout.
+
 ## 6.2.12 - 2026-12-06
 
 - Improves the competition board, round selection, menus, side panel and foul-line visibility.
