@@ -26,6 +26,46 @@ def _wait_until(root, predicate, timeout=1.5):
 
 
 @pytest.mark.parametrize("language", ["en", "cs"])
+def test_pairing_qr_stays_visible_when_phone_opens_page(monkeypatch, language):
+    monkeypatch.setattr(trial, "refresh_trial_status", lambda: trial.TrialStatus(False, False, 0, 3, None))
+    monkeypatch.setattr(activation, "start_pairing", lambda: activation.PairingStart(
+        "token", "123456", "https://account.ljr.tomaspisar.cz/approve/pairing#example", 600,
+    ))
+    def viewed(_token):
+        raise activation.ActivationError("Viewed", "pairing_viewed")
+    monkeypatch.setattr(activation, "activate_pairing", viewed)
+    root = tk.Tk()
+    root.withdraw()
+    ThemeManager(root).apply("dark")
+    copy = licensing._activation_copy(language)
+    observed = {}
+
+    def inspect():
+        dialog = next(c for c in root.winfo_children() if isinstance(c, tk.Toplevel))
+        root.update_idletasks()
+        observed["window_fits"] = dialog.winfo_height() <= root.winfo_screenheight() - 70
+        pair = next(w for w in _descendants(dialog) if isinstance(w, ttk.Button) and w.cget("text") == copy["pair"])
+        pair.invoke()
+        pair_dialog = next(c for c in dialog.winfo_children() if isinstance(c, tk.Toplevel))
+        assert _wait_until(root, lambda: any(isinstance(w, ttk.Label) and w.cget("text") == copy["pair_opened"] for w in _descendants(pair_dialog)), timeout=4)
+        qr = next(w for w in _descendants(pair_dialog) if isinstance(w, ttk.Label) and w.cget("image"))
+        observed["qr_visible"] = bool(qr.winfo_ismapped())
+        observed["scan_visible"] = any(isinstance(w, ttk.Label) and w.cget("text") == copy["pair_scan"] and w.winfo_ismapped() for w in _descendants(pair_dialog))
+        observed["pair_fits"] = pair_dialog.winfo_height() <= root.winfo_screenheight() - 40 and pair_dialog.winfo_width() <= root.winfo_screenwidth() - 20
+        observed["qr_inside"] = (qr.winfo_rootx() >= pair_dialog.winfo_rootx()
+                                  and qr.winfo_rooty() >= pair_dialog.winfo_rooty()
+                                  and qr.winfo_rootx() + qr.winfo_width() <= pair_dialog.winfo_rootx() + pair_dialog.winfo_width()
+                                  and qr.winfo_rooty() + qr.winfo_height() <= pair_dialog.winfo_rooty() + pair_dialog.winfo_height())
+        pair_dialog.destroy()
+        dialog.destroy()
+
+    root.after(30, inspect)
+    licensing.ensure_license_or_trial(root, language, activation.StartupAuthorizationCheck("missing", "authorization.missing", None))
+    root.destroy()
+    assert observed == {"window_fits": True, "qr_visible": True, "scan_visible": True, "pair_fits": True, "qr_inside": True}
+
+
+@pytest.mark.parametrize("language", ["en", "cs"])
 def test_code_step_has_back_and_activate_actions(monkeypatch, language):
     observed = {}
     request_started = threading.Event()

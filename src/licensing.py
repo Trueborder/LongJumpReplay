@@ -215,7 +215,7 @@ def _activation_copy(language: str) -> dict[str, str]:
             "activate": "Aktivovat tento počítač", "code_sent": "Kód byl odeslán na {email}. Platí {minutes} minut. Zkontrolujte také spam.",
             "activated": "Hotovo. Tento počítač je aktivován.", "working": "Pracuji…", "start": "Spustit 72hodinové hodnocení",
             "continue": "Pokračovat v hodnocení", "cancel": "Ukončit", "active": "Hodnocení je aktivní do {expiry}. Zbývají {remaining} exporty.",
-            "alternate": "Aktivovat pomocí klíče", "pair": "Spárovat přes zákaznický portál", "pair_title": "Spárovat tento počítač", "pair_hint": "Otevřete odkaz v zákaznickém portálu nebo zadejte šestimístný kód. Po schválení se počítač aktivuje automaticky.", "pair_open": "Otevřít portál", "pair_copy": "Kopírovat kód", "pair_waiting": "Čekám na schválení…", "pair_done": "Hotovo. Tento počítač je aktivován.",
+            "alternate": "Aktivovat pomocí klíče", "pair": "Aktivovat pomocí QR kódu", "pair_title": "Spárovat tento počítač", "pair_hint": "Otevřete odkaz v zákaznickém portálu nebo zadejte šestimístný kód. Po schválení se počítač aktivuje automaticky.", "pair_open": "Otevřít portál", "pair_copy": "Kopírovat kód", "pair_waiting": "Čekám na schválení…", "pair_done": "Hotovo. Tento počítač je aktivován.",
             "key_title": "Aktivační klíč z portálu", "key": "Aktivační klíč",
             "key_hint": "Klíč ve formátu 0000-ABCD-2EFG najdete ve svém zákaznickém účtu.", "key_activate": "Aktivovat tento počítač",
             "back": "Zpět", "need_email": "Zadejte platnou e-mailovou adresu.", "need_code": "Zadejte šestimístný kód z e-mailu.",
@@ -234,7 +234,7 @@ def _activation_copy(language: str) -> dict[str, str]:
         "activate": "Activate this computer", "code_sent": "Code sent to {email}. It is valid for {minutes} minutes. Check spam too.",
         "activated": "Done. This computer is activated.", "working": "Working…", "start": "Start 72-hour evaluation",
         "continue": "Continue evaluation", "cancel": "Exit", "active": "Evaluation active until {expiry}. Exports remaining: {remaining}.",
-         "alternate": "Activate with a key", "pair": "Pair from customer portal", "pair_title": "Pair this computer", "pair_hint": "Open the link in your customer portal or enter the six-digit code. After approval, this computer activates automatically.", "pair_open": "Open portal", "pair_copy": "Copy code", "pair_waiting": "Waiting for approval…", "pair_done": "Done. This computer is activated.",
+         "alternate": "Activate with a key", "pair": "Activate with QR code", "pair_title": "Pair this computer", "pair_hint": "Open the link in your customer portal or enter the six-digit code. After approval, this computer activates automatically.", "pair_open": "Open portal", "pair_copy": "Copy code", "pair_waiting": "Waiting for approval…", "pair_done": "Done. This computer is activated.",
          "key_title": "Portal activation key", "key": "Activation key",
         "key_hint": "Find the 0000-ABCD-2EFG key in your customer account.", "key_activate": "Activate this computer",
         "back": "Back", "need_email": "Enter a valid email address.", "need_code": "Enter the six-digit code from the email.",
@@ -282,10 +282,37 @@ def ensure_license_or_trial(
     center_popup(dialog)
     dialog.title(copy["title"])
     dialog.resizable(False, False)
-    dialog.minsize(680, 0)
+    dialog.minsize(0, 0)
     dialog.grab_set()
-    body = ttk.Frame(dialog, padding=22)
-    body.pack(fill="both", expand=True)
+    viewport = ttk.Frame(dialog)
+    viewport.pack(fill="both", expand=True)
+    scroll = ttk.Scrollbar(viewport, orient="vertical")
+    canvas = tk.Canvas(viewport, highlightthickness=0, yscrollcommand=scroll.set)
+    scroll.configure(command=canvas.yview)
+    scroll.pack(side="right", fill="y")
+    canvas.pack(side="left", fill="both", expand=True)
+    body = ttk.Frame(canvas, padding=22)
+    body_window = canvas.create_window((0, 0), window=body, anchor="nw")
+    body.bind("<Configure>", lambda _event: canvas.configure(scrollregion=canvas.bbox("all")))
+    canvas.bind("<Configure>", lambda event: canvas.itemconfigure(body_window, width=event.width))
+    dialog.bind("<MouseWheel>", lambda event: canvas.yview_scroll(-int(event.delta / 120), "units"), add="+")
+
+    def show_focused_control(event: tk.Event) -> None:
+        widget = event.widget
+        if not isinstance(widget, (ttk.Button, ttk.Entry)):
+            return
+        def reveal() -> None:
+            if not widget.winfo_exists():
+                return
+            top = widget.winfo_rooty() - canvas.winfo_rooty()
+            bottom = top + widget.winfo_height()
+            if top < 0:
+                canvas.yview_scroll(-max(1, (-top + 19) // 20), "units")
+            elif bottom > canvas.winfo_height():
+                canvas.yview_scroll(max(1, (bottom - canvas.winfo_height() + 19) // 20), "units")
+        dialog.after_idle(reveal)
+
+    dialog.bind("<FocusIn>", show_focused_control, add="+")
     hero = tk.Frame(body, bg="#101a20", padx=18, pady=16)
     hero.pack(fill="x", pady=(0, 14))
     tk.Label(hero, text="LONGJUMPREPLAY", bg="#101a20", fg="#62d9c6", font=("Segoe UI Semibold", 10)).pack(anchor="w")
@@ -354,9 +381,11 @@ def ensure_license_or_trial(
     def fit_dialog_to_content() -> None:
         """Resize after switching steps so newly packed controls cannot be clipped."""
         dialog.update_idletasks()
-        width = max(dialog.winfo_width(), dialog.winfo_reqwidth())
-        height = dialog.winfo_reqheight()
+        width = max(600, body.winfo_reqwidth() + 24)
+        height = body.winfo_reqheight()
         screen_width, screen_height = dialog.winfo_screenwidth(), dialog.winfo_screenheight()
+        width = min(width, max(320, screen_width - 48))
+        height = min(height, max(240, screen_height - 100))
         x = max(0, (screen_width - width) // 2)
         y = max(0, (screen_height - height) // 2)
         dialog.geometry(f"{width}x{height}+{x}+{y}")
@@ -451,8 +480,42 @@ def ensure_license_or_trial(
         pair_dialog.title(copy["pair_title"])
         pair_dialog.resizable(False, False)
         pair_dialog.grab_set()
-        pane = ttk.Frame(pair_dialog, padding=24)
-        pane.pack(fill="both", expand=True)
+        pair_viewport = ttk.Frame(pair_dialog)
+        pair_viewport.pack(fill="both", expand=True)
+        pair_scroll = ttk.Scrollbar(pair_viewport, orient="vertical")
+        pair_canvas = tk.Canvas(pair_viewport, highlightthickness=0, yscrollcommand=pair_scroll.set)
+        pair_scroll.configure(command=pair_canvas.yview)
+        pair_scroll.pack(side="right", fill="y")
+        pair_canvas.pack(side="left", fill="both", expand=True)
+        pane = ttk.Frame(pair_canvas, padding=24)
+        pair_window = pair_canvas.create_window((0, 0), window=pane, anchor="nw")
+        pane.bind("<Configure>", lambda _event: pair_canvas.configure(scrollregion=pair_canvas.bbox("all")))
+        pair_canvas.bind("<Configure>", lambda event: pair_canvas.itemconfigure(pair_window, width=event.width))
+        pair_dialog.bind("<MouseWheel>", lambda event: pair_canvas.yview_scroll(-int(event.delta / 120), "units"), add="+")
+
+        def reveal_pair_control(event: tk.Event) -> None:
+            widget = event.widget
+            if not isinstance(widget, (ttk.Button, ttk.Entry)):
+                return
+            def reveal() -> None:
+                if not widget.winfo_exists():
+                    return
+                top = widget.winfo_rooty() - pair_canvas.winfo_rooty()
+                bottom = top + widget.winfo_height()
+                if top < 0:
+                    pair_canvas.yview_scroll(-max(1, (-top + 19) // 20), "units")
+                elif bottom > pair_canvas.winfo_height():
+                    pair_canvas.yview_scroll(max(1, (bottom - pair_canvas.winfo_height() + 19) // 20), "units")
+            pair_dialog.after_idle(reveal)
+
+        pair_dialog.bind("<FocusIn>", reveal_pair_control, add="+")
+
+        def fit_pair_dialog() -> None:
+            pair_dialog.update_idletasks()
+            width = min(pane.winfo_reqwidth() + 24, max(320, pair_dialog.winfo_screenwidth() - 48))
+            height = min(pane.winfo_reqheight(), max(240, pair_dialog.winfo_screenheight() - 100))
+            pair_dialog.geometry(f"{width}x{height}")
+            center_popup(pair_dialog, dialog)
         ttk.Label(pane, text=copy["pair_title"], style="Title.TLabel").pack(anchor="w")
         ttk.Label(pane, text=copy["pair_hint"], wraplength=520, justify="left").pack(anchor="w", pady=(6, 18))
         pairing_content = ttk.Frame(pane)
@@ -470,7 +533,7 @@ def ensure_license_or_trial(
         ttk.Label(pairing_details, textvariable=pair_code, font=("Consolas", 22, "bold")).pack(anchor="w", pady=(4, 10))
         ttk.Label(pairing_details, text=copy["pair_link"], style="Heading.TLabel").pack(anchor="w")
         pair_url = tk.StringVar(value="")
-        url_entry = ttk.Entry(pairing_details, textvariable=pair_url, width=48, state="readonly")
+        url_entry = ttk.Entry(pairing_details, textvariable=pair_url, width=28, state="readonly")
         url_entry.pack(fill="x", pady=(4, 10))
         pair_expiry = tk.StringVar(value="")
         ttk.Label(pairing_details, textvariable=pair_expiry).pack(anchor="w")
@@ -509,8 +572,6 @@ def ensure_license_or_trial(
 
             def failed(error: object) -> None:
                 if getattr(error, "code", None) == "pairing_viewed":
-                    pair_qr.pack_forget()
-                    pair_scan_label.pack_forget()
                     pair_status.configure(text=copy["pair_opened"])
                     pair_dialog.after(1800, poll)
                     return
@@ -537,6 +598,7 @@ def ensure_license_or_trial(
             try:
                 pair_qr_photo = ImageTk.PhotoImage(image)
                 pair_qr.configure(image=pair_qr_photo, text="")
+                fit_pair_dialog()
             except (tk.TclError, TypeError, ValueError):
                 pair_qr.configure(text=copy["pair_qr_unavailable"], image="")
 
@@ -563,6 +625,7 @@ def ensure_license_or_trial(
             pair_status.configure(text=str(error))
 
         _run_background(pair_dialog, activation_api.start_pairing, pairing_started, pairing_failed)
+        fit_pair_dialog()
         fit_dialog_to_content()
 
     def show_key_activation() -> None:
