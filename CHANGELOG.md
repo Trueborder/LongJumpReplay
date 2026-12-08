@@ -1,5 +1,9 @@
 # LongJumpReplay changelog
 
+## 6.2.14 - 2026-12-08
+
+- Prevents a camera startup crash caused by overlapping DirectShow camera probes.
+
 ## 6.2.13 - 2026-12-07
 
 - Keeps the activation QR code visible while the approval page is open.
