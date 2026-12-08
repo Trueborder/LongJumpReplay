@@ -1757,7 +1757,10 @@ class MainWindow:
         self._camera_probe_stop = probe_stop
         self._camera_probe_generation += 1
         generation = self._camera_probe_generation
-        if self.config.camera.source_type != "camera":
+        # The foreground capture owns DirectShow during startup. Opening a
+        # second capture here can corrupt native memory, even when probing a
+        # different index. ANY can also choose DirectShow.
+        if self.config.camera.source_type != "camera" or self.config.camera.backend.upper() in {"DSHOW", "ANY"}:
             with self._camera_probe_lock:
                 self._camera_probe_results = {}
             return
