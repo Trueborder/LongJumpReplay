@@ -1,5 +1,6 @@
 import time
 import json
+from zipfile import ZipFile
 from pathlib import Path
 from queue import Queue
 
@@ -72,10 +73,14 @@ def test_attempt_is_pinned_then_encoded_and_exported(tmp_path, jpeg_frame):
     clipped = _wait_for(manager, ready.attempt_id, {AttemptState.EXPORTED, AttemptState.ERROR})
     assert clipped.state is AttemptState.EXPORTED
     assert original_path.read_bytes() == original_bytes
-    metadata = json.loads(clipped.export_path.with_suffix(".json").read_text(encoding="utf-8"))
+    with ZipFile(clipped.export_path) as bundle:
+        metadata_name = next(name for name in bundle.namelist() if name.endswith(".json"))
+        metadata = json.loads(bundle.read(metadata_name))
+        video_name = next(name for name in bundle.namelist() if name.endswith(".mp4"))
+        extracted = Path(bundle.extract(video_name, tmp_path / "extracted"))
     assert metadata["export_clip"]["reencoded"] is True
     assert metadata["export_clip"]["frame_count"] < ready.frame_count
-    cap = cv2.VideoCapture(str(clipped.export_path))
+    cap = cv2.VideoCapture(str(extracted))
     assert int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) == metadata["export_clip"]["frame_count"]
     assert cap.read()[0]
     cap.release()
@@ -286,12 +291,12 @@ def test_shutdown_promotes_an_encode_already_started_in_the_cache(tmp_path, jpeg
     for i in range(12):
         ring.append(now + i * 10_000_000, jpeg, 160, 90)
     started, resume = Event(), Event()
-    real_export = attempts_module.export_clip
+    real_export = attempts_module.store_packets
     def delayed_export(*args, **kwargs):
         started.set()
         assert resume.wait(5)
         return real_export(*args, **kwargs)
-    monkeypatch.setattr(attempts_module, "export_clip", delayed_export)
+    monkeypatch.setattr(attempts_module, "store_packets", delayed_export)
     manager = AttemptManager(ring, AttemptsConfig(pre_seconds=.1, post_seconds=0), ExportConfig(),
                              tmp_path / "cache", Queue(), tmp_path / "recordings")
     manager.start()

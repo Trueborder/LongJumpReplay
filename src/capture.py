@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import json
 import mmap
 import os
@@ -232,6 +233,8 @@ class NativeMediaFoundationSource:
             if struct.unpack_from("<q", mapping, offset)[0] != sequence:
                 continue
             self._last_sequence = sequence
+            self.last_source_sequence = sequence
+            self.last_source_timestamp_ticks = _ticks
             return True, frame
         return False, None
 
@@ -275,6 +278,14 @@ class NativeThenOpenCVSource:
             self._source = OpenCVCameraSource(fallback_config)
             self._source.open()
             self.description = f"⚠ Native backend unavailable ({exc}); fallback · {self._source.description}"
+
+    @property
+    def last_source_sequence(self) -> int | None:
+        return getattr(self._source, 'last_source_sequence', None)
+
+    @property
+    def last_source_timestamp_ticks(self) -> int | None:
+        return getattr(self._source, 'last_source_timestamp_ticks', None)
 
     def read(self) -> tuple[bool, np.ndarray | None]: return self._source.read()
     def close(self) -> None: self._source.close()
@@ -355,7 +366,13 @@ class CaptureEngine:
         self._packet_listener: Callable[[FramePacket], None] | None = None
         self._automatic_frame_listener: Callable[[np.ndarray, int], bool] | None = None
         self.latest = LatestFrameStore()
-        self._raw_queue: Queue[tuple[int, int, int, np.ndarray]] = Queue(maxsize=buffer_config.encoder_queue_size)
+        self._raw_budget = min(128 * 1024**2, buffer_config.max_memory_mb * 1024**2 // 4)
+        expected_bytes = max(1, camera_config.width * camera_config.height * 3)
+        queue_limit = max(1, min(buffer_config.encoder_queue_size, self._raw_budget // expected_bytes))
+        self._raw_queue: Queue[tuple] = Queue(maxsize=queue_limit)
+        self._source_drops = 0
+        self._shutdown_discards = 0
+        self._next_capture_index = 0
         self._stop_event = Event()
         self._capture_thread: Thread | None = None
         self._encoder_thread: Thread | None = None
@@ -398,6 +415,10 @@ class CaptureEngine:
     def start(self) -> None:
         if self.is_running:
             return
+        if self._encoder_thread and self._encoder_thread.is_alive():
+            with self._stats_lock:
+                self._last_error = "Previous encoder is still stopping."
+            return
         self._stop_event.clear()
         self._capture_thread = Thread(target=self._capture_loop, name="capture", daemon=True)
         self._encoder_thread = Thread(target=self._encoder_loop, name="jpeg-encoder", daemon=True)
@@ -427,6 +448,8 @@ class CaptureEngine:
             try:
                 self._raw_queue.get_nowait()
                 self._raw_queue.task_done()
+                with self._stats_lock:
+                    self._shutdown_discards += 1
             except Empty:
                 break
         deadline = time.perf_counter() + max(.1, timeout)
@@ -436,6 +459,15 @@ class CaptureEngine:
                 thread.join(max(0.0, deadline - time.perf_counter()))
                 if thread.is_alive():
                     alive.append(thread.name)
+        if not alive:
+            while True:
+                try:
+                    self._raw_queue.get_nowait()
+                    self._raw_queue.task_done()
+                except Empty:
+                    break
+                with self._stats_lock:
+                    self._shutdown_discards += 1
         self._logger.info("capture_stopped", extra={"event_data": {"event": "capture_stopped", "alive_workers": alive}})
         return alive
 
@@ -451,7 +483,7 @@ class CaptureEngine:
         return (len(times) - 1) / elapsed if elapsed > 0 else 0.0
 
     def _capture_loop(self) -> None:
-        capture_index = 0
+        capture_index = self._next_capture_index
         while not self._stop_event.is_set():
             source = self._make_source()
             with self._source_lock:
@@ -466,6 +498,7 @@ class CaptureEngine:
                         self._target_fps = source_fps
                 self._logger.info("camera_opened", extra={"event_data": {"event": "camera_opened", "source": source.description}})
                 consecutive_failures = 0
+                previous_source_sequence = None
                 while not self._stop_event.is_set():
                     ok, frame = source.read()
                     if self._stop_event.is_set():
@@ -481,6 +514,13 @@ class CaptureEngine:
                         time.sleep(.002)
                         continue
                     consecutive_failures = 0
+                    source_sequence = getattr(source, 'last_source_sequence', None)
+                    source_ticks = getattr(source, 'last_source_timestamp_ticks', None)
+                    if source_sequence is not None and previous_source_sequence is not None:
+                        gap = max(0, source_sequence - previous_source_sequence - 1)
+                        with self._stats_lock:
+                            self._source_drops += gap
+                    previous_source_sequence = source_sequence
                     self.latest.update(frame, timestamp_ns, capture_index)
                     with self._stats_lock:
                         self._captured_frames += 1
@@ -492,8 +532,16 @@ class CaptureEngine:
                         # At slow source rates even one skipped frame can hide
                         # the plant. Keep enough original frames for advice.
                         cadence = min(cadence, automatic_cadence)
-                    if capture_index % cadence == 0:
-                        item = (capture_index, timestamp_ns, wall_time_ns, frame)
+                    if (self.buffer_enabled or self._packet_listener is not None) and capture_index % cadence == 0:
+                        item = (capture_index, timestamp_ns, wall_time_ns, frame, source_sequence, source_ticks)
+                        # Negotiated dimensions can differ from requested ones.
+                        while self._raw_queue.qsize() and (self._raw_queue.qsize() + 1) * frame.nbytes > self._raw_budget:
+                            try:
+                                self._raw_queue.get_nowait(); self._raw_queue.task_done()
+                            except Empty:
+                                break
+                            with self._stats_lock:
+                                self._queue_drops += 1
                         try:
                             self._raw_queue.put_nowait(item)
                         except Full:
@@ -508,6 +556,7 @@ class CaptureEngine:
                             with self._stats_lock:
                                 self._queue_drops += 1
                     capture_index += 1
+                    self._next_capture_index = capture_index
             except Exception as exc:
                 if not self._stop_event.is_set():
                     with self._stats_lock:
@@ -526,39 +575,72 @@ class CaptureEngine:
                 break
             self._stop_event.wait(max(.1, self.camera_config.reconnect_seconds))
 
+    def _encode_frame(self, item: tuple, params: list[int]):
+        capture_index, timestamp_ns, wall_time_ns, frame, source_sequence, source_ticks = item
+        started = time.perf_counter()
+        ok, encoded = cv2.imencode(".jpg", frame, params)
+        if not ok:
+            raise RuntimeError("JPEG encoding failed")
+        height, width = frame.shape[:2]
+        packet = FramePacket(0, timestamp_ns, encoded.tobytes(), width, height, wall_time_ns,
+                             capture_index, source_sequence, source_ticks)
+        return packet, (time.perf_counter() - started) * 1000
+
+    def _publish_encoded(self, result) -> None:
+        packet, elapsed_ms = result
+        if self.buffer_enabled:
+            packet = self.ring_buffer.append(
+                packet.timestamp_ns, packet.jpeg, packet.width, packet.height, packet.wall_time_ns,
+                capture_index=packet.capture_index, source_sequence=packet.source_sequence,
+                source_timestamp_ticks=packet.source_timestamp_ticks,
+            )
+        listener = self._packet_listener
+        if listener is not None:
+            listener(packet)
+        with self._stats_lock:
+            self._encoded_frames += 1
+            self._encode_duration_sum_ms += elapsed_ms
+            self._average_encode_ms = self._encode_duration_sum_ms / self._encoded_frames
+            self._encode_fps = self._rolling_fps(self._encode_times, time.perf_counter())
+
     def _encoder_loop(self) -> None:
         params = [cv2.IMWRITE_JPEG_QUALITY, self.buffer_config.jpeg_quality]
-        while not self._stop_event.is_set() or not self._raw_queue.empty():
-            try:
-                capture_index, timestamp_ns, wall_time_ns, frame = self._raw_queue.get(timeout=.1)
-            except Empty:
-                continue
-            try:
-                started = time.perf_counter()
-                ok, encoded = cv2.imencode(".jpg", frame, params)
-                elapsed_ms = (time.perf_counter() - started) * 1000
-                if not ok:
-                    with self._stats_lock: self._encode_failures += 1
+        parallel = 2 if self.camera_config.fps >= 200 and self.camera_config.width * self.camera_config.height >= 1280 * 720 else 1
+        if parallel == 1:
+            while not self._stop_event.is_set() or not self._raw_queue.empty():
+                try:
+                    item = self._raw_queue.get(timeout=.1)
+                except Empty:
                     continue
-                height, width = frame.shape[:2]
-                jpeg = encoded.tobytes()
-                packet = FramePacket(0, timestamp_ns, jpeg, width, height, wall_time_ns)
-                if self.buffer_enabled:
-                    packet = self.ring_buffer.append(timestamp_ns, jpeg, width, height, wall_time_ns)
-                listener = self._packet_listener
-                if listener is not None:
-                    listener(packet)
-                with self._stats_lock:
-                    self._encoded_frames += 1
-                    self._encode_duration_sum_ms += elapsed_ms
-                    self._average_encode_ms = self._encode_duration_sum_ms / self._encoded_frames
-                    self._encode_fps = self._rolling_fps(self._encode_times, time.perf_counter())
-            except Exception as exc:
-                with self._stats_lock:
-                    self._encode_failures += 1
-                    self._last_error = f"JPEG encoder error: {exc}"
-            finally:
-                self._raw_queue.task_done()
+                try:
+                    self._publish_encoded(self._encode_frame(item, params))
+                except Exception as exc:
+                    with self._stats_lock:
+                        self._encode_failures += 1
+                        self._last_error = f"JPEG encoder error: {exc}"
+                finally:
+                    self._raw_queue.task_done()
+            return
+        pending = deque()
+        with ThreadPoolExecutor(max_workers=parallel, thread_name_prefix="jpeg-packet") as pool:
+            while not self._stop_event.is_set() or pending or not self._raw_queue.empty():
+                if len(pending) < parallel:
+                    try:
+                        item = self._raw_queue.get(timeout=.002 if pending else .1)
+                    except Empty:
+                        pass
+                    else:
+                        pending.append(pool.submit(self._encode_frame, item, params))
+                if not pending or (len(pending) < parallel and not pending[0].done() and not self._stop_event.is_set()):
+                    continue
+                try:
+                    self._publish_encoded(pending.popleft().result())
+                except Exception as exc:
+                    with self._stats_lock:
+                        self._encode_failures += 1
+                        self._last_error = f"JPEG encoder error: {exc}"
+                finally:
+                    self._raw_queue.task_done()
 
     def stats(self) -> CaptureStats:
         with self._stats_lock:
@@ -566,5 +648,5 @@ class CaptureEngine:
                 self._captured_frames, self._encoded_frames, self._capture_fps, self._encode_fps,
                 self._queue_drops, self._read_failures, self._encode_failures,
                 self._average_encode_ms, self._raw_queue.qsize(), self._source_description, self._last_error,
-                target_fps=self._target_fps,
+                target_fps=self._target_fps, source_drops=self._source_drops, shutdown_discards=self._shutdown_discards,
             )

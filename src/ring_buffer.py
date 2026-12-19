@@ -25,11 +25,15 @@ class TimeRingBuffer:
         self._next_seq = 0
         self._lock = RLock()
 
-    def append(self, timestamp_ns: int, jpeg: bytes, width: int, height: int, wall_time_ns: int = 0) -> FramePacket:
+    @property
+    def memory_limit_bytes(self) -> int:
+        return self._max_memory_bytes
+
+    def append(self, timestamp_ns: int, jpeg: bytes, width: int, height: int, wall_time_ns: int = 0, *, capture_index: int | None = None, source_sequence: int | None = None, source_timestamp_ticks: int | None = None) -> FramePacket:
         if not jpeg:
             raise ValueError("JPEG data cannot be empty")
         with self._lock:
-            packet = FramePacket(self._next_seq, timestamp_ns, bytes(jpeg), width, height, wall_time_ns)
+            packet = FramePacket(self._next_seq, timestamp_ns, bytes(jpeg), width, height, wall_time_ns, capture_index, source_sequence, source_timestamp_ticks)
             self._next_seq += 1
             self._packets[packet.seq] = packet
             self._timestamps.append(timestamp_ns)

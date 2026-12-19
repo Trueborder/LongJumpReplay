@@ -1451,7 +1451,7 @@ class SettingsDialog(tk.Toplevel):
     def _build_advanced(self, f: ttk.Frame) -> None:
         r = self._title(f, "Advanced", "Pokročilé", "Change these only when troubleshooting a specific camera or codec.", "Měň pouze při řešení konkrétního problému s kamerou nebo kodekem.")
         self._vars["temp_codec"] = tk.StringVar(value=self.working.attempts.temp_codec)
-        self._row(f, r, "Temporary video codec", "Kodek dočasného videa", self._vars["temp_codec"], impact="high"); r += 1
+        self._row(f, r, "Fallback video codec", "Záložní kodek videa", self._vars["temp_codec"], desc_en="Original JPEG packets are saved directly when possible. This codec is used only for clips that cannot fit a single indexed AVI.", desc_cs="Původní JPEG snímky se ukládají přímo, pokud je to možné. Tento kodek se použije pouze u klipů, které nelze uložit do jednoho indexovaného AVI.", impact="high"); r += 1
         self._row(f, r, "JPEG encoder queue size", "Velikost fronty JPEG enkodéru", self._vars["queue_size"], impact="medium"); r += 1
         self._row(f, r, "Store every Nth frame", "Ukládat každý N-tý snímek", self._vars["store_nth"], desc_en="Values above 1 reduce evidence temporal resolution. While Auto Detect is active, it keeps at least 30 fps when the source allows it.", desc_cs="Hodnoty nad 1 snižují časové rozlišení důkazu. Zapnutá automatická detekce ukládá nejméně 30 sn./s, pokud to zdroj umožňuje.", impact="very_high")
 

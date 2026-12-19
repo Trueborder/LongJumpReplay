@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 from pathlib import Path
-from queue import Empty, Queue
+from queue import Empty, Full, Queue
 from threading import Event, Lock, Thread
 
 import cv2
+
+from .packet_archive import read_packet_image
 
 
 class RecordingThumbnailWorker:
@@ -14,7 +16,7 @@ class RecordingThumbnailWorker:
         self.thumbnail_directory = Path(thumbnail_directory)
         self.event_queue = event_queue
         self.size = size
-        self._queue: Queue[tuple[int, Path, int, str]] = Queue()
+        self._queue: Queue[tuple[int, Path, int, str]] = Queue(maxsize=64)
         self._pending: set[tuple[int, str, int]] = set()
         self._published: set[Path] = set()
         self._lock = Lock()
@@ -36,7 +38,8 @@ class RecordingThumbnailWorker:
         if not video_path or not video_path.exists():
             return
         try:
-            stamp = f"{video_path.stat().st_size}-{video_path.stat().st_mtime_ns}"
+            stat = video_path.stat()
+            stamp = f"{stat.st_size}-{stat.st_mtime_ns}"
         except OSError:
             return
         key = (int(attempt_id), stamp, max(0, int(frame_index)))
@@ -52,7 +55,11 @@ class RecordingThumbnailWorker:
             if key in self._pending:
                 return
             self._pending.add(key)
-        self._queue.put((int(attempt_id), Path(video_path), max(0, int(frame_index)), stamp))
+        try:
+            self._queue.put_nowait((int(attempt_id), Path(video_path), max(0, int(frame_index)), stamp))
+        except Full:
+            with self._lock:
+                self._pending.discard(key)
 
     def _loop(self) -> None:
         while not self._stop.is_set():
@@ -62,27 +69,29 @@ class RecordingThumbnailWorker:
                 continue
             target = self.thumbnail_directory / f"recording_{attempt_id:04d}_{stamp}_f{frame_index:06d}.png"
             try:
-                capture = cv2.VideoCapture(str(video_path))
-                try:
-                    if not capture.isOpened():
-                        raise RuntimeError("video could not be opened")
-                    capture.set(cv2.CAP_PROP_POS_FRAMES, frame_index)
-                    ok, frame = capture.read()
-                    if not ok or frame is None:
-                        capture.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                frame = read_packet_image(video_path, frame_index) if video_path.suffix.lower() == ".avi" else None
+                if frame is None:
+                    capture = cv2.VideoCapture(str(video_path))
+                    try:
+                        if not capture.isOpened():
+                            raise RuntimeError("video could not be opened")
+                        capture.set(cv2.CAP_PROP_POS_FRAMES, frame_index)
                         ok, frame = capture.read()
-                    if not ok or frame is None:
-                        raise RuntimeError("no video frame available")
-                    width, height = self.size
-                    thumb = cv2.resize(frame, (width, height), interpolation=cv2.INTER_AREA)
-                    temporary = target.with_name(target.name + ".tmp.png")
-                    if not cv2.imwrite(str(temporary), thumb):
-                        raise RuntimeError("thumbnail could not be written")
-                    temporary.replace(target)
-                    with self._lock:
-                        self._published.add(target)
-                finally:
-                    capture.release()
+                        if not ok or frame is None:
+                            capture.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                            ok, frame = capture.read()
+                        if not ok or frame is None:
+                            raise RuntimeError("no video frame available")
+                    finally:
+                        capture.release()
+                width, height = self.size
+                thumb = cv2.resize(frame, (width, height), interpolation=cv2.INTER_AREA)
+                temporary = target.with_name(target.name + ".tmp.png")
+                if not cv2.imwrite(str(temporary), thumb):
+                    raise RuntimeError("thumbnail could not be written")
+                temporary.replace(target)
+                with self._lock:
+                    self._published.add(target)
                 self.event_queue.put(("recording_thumbnail_ready", (attempt_id, target)))
             except Exception as exc:
                 self.event_queue.put(("recording_thumbnail_failed", (attempt_id, str(exc))))

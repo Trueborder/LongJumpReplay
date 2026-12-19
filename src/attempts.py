@@ -6,8 +6,7 @@ from dataclasses import replace
 import json
 from pathlib import Path
 from queue import Queue
-import shutil
-from threading import Event, RLock, Thread
+from threading import BoundedSemaphore, Event, Lock, RLock, Thread
 import time
 from typing import Iterable
 
@@ -17,6 +16,7 @@ from .config import AttemptsConfig, ExportConfig
 from .exporter import decode_packet, estimate_fps, export_clip
 from .models import AttemptDecision, AttemptMarker, AttemptSession, AttemptState, FramePacket, MediaFrame
 from .ring_buffer import TimeRingBuffer
+from .packet_archive import can_store_packets, store_packets, read_packet_image
 
 
 class AttemptManager:
@@ -33,6 +33,8 @@ class AttemptManager:
     # same small neighbourhood. Twelve 720p frames are still bounded, but avoid
     # repeatedly JPEG-decoding those frames across tools.
     DECODE_CACHE_FRAMES = 12
+    DECODE_CACHE_BYTES = 128 * 1024**2
+    MAX_OPEN_DECODERS = 2
 
     def __init__(
         self,
@@ -53,11 +55,15 @@ class AttemptManager:
         self._attempts: list[AttemptSession] = []
         self._next_id = 1
         self._stop = Event()
+        self._wake = Event()
+        self._storage_slots = BoundedSemaphore(2)
         self._thread: Thread | None = None
         self._workers: dict[str, Thread] = {}
         self._pending_exports: dict[int, tuple[Path, float | None, bool, tuple[float, float | None] | None]] = {}
-        self._video_caps: dict[int, cv2.VideoCapture] = {}
+        self._codec_lock = Lock()
+        self._video_caps: OrderedDict[int, cv2.VideoCapture] = OrderedDict()
         self._frame_cache: dict[int, OrderedDict[int, tuple[object, int]]] = {}
+        self._frame_cache_order: OrderedDict[tuple[int, int], None] = OrderedDict()
         self._video_next_index: dict[int, int] = {}
         self._cancelled_attempt_ids: set[int] = set()
         self._retained_over_limit = False
@@ -68,22 +74,30 @@ class AttemptManager:
         self.persistent_directory.mkdir(parents=True, exist_ok=True)
         self._recover_cache_index()
         self._stop.clear()
+        self._wake.clear()
         self._thread = Thread(target=self._loop, name="attempt-manager", daemon=True)
         self._thread.start()
 
     def stop(self, timeout: float = 3.0) -> list[str]:
         self._stop.set()
+        self._wake.set()
         deadline = time.perf_counter() + max(.1, timeout)
         if self._thread and self._thread.is_alive():
             self._thread.join(max(.0, deadline - time.perf_counter()))
         with self._lock:
             self._cancelled_attempt_ids.update(a.attempt_id for a in self._attempts if not a.persistent)
             workers = list(self._workers.items())
-            for cap in self._video_caps.values():
-                cap.release()
-            self._video_caps.clear()
+            codec_busy = not self._codec_lock.acquire(timeout=max(0.0, deadline - time.perf_counter()))
+            if not codec_busy:
+                try:
+                    for cap in self._video_caps.values():
+                        cap.release()
+                    self._video_caps.clear()
+                    self._video_next_index.clear()
+                finally:
+                    self._codec_lock.release()
             self._frame_cache.clear()
-            self._video_next_index.clear()
+            self._frame_cache_order.clear()
         # Codec and copy workers are allowed to finish, but never outlive the
         # requested shutdown budget. This also prevents test/session builds from
         # accumulating OpenCV workers across repeated window launches.
@@ -93,7 +107,7 @@ class AttemptManager:
                 break
             if worker.is_alive():
                 worker.join(remaining)
-        alive = []
+        alive = ["replay-codec"] if codec_busy else []
         if self._thread and self._thread.is_alive():
             alive.append(self._thread.name)
         with self._lock:
@@ -123,6 +137,14 @@ class AttemptManager:
         now = time.time()
         select_new = self.config.auto_select_new if select is None else select
         with self._lock:
+            # Pending clips may share packets with each other and the ring.
+            # Admission uses unique retained packet bytes; existing evidence
+            # stays pinned even under pressure.
+            pinned = {id(packet): packet.size_bytes for item in self._attempts for packet in item.packets}
+            combined = pinned | {id(packet): packet.size_bytes for packet in packets}
+            if pinned and sum(combined.values()) > self.ring_buffer.memory_limit_bytes:
+                self.event_queue.put(("capture_memory_pressure", None))
+                return None
             if select is not False:
                 for attempt in self._attempts:
                     attempt.selected = False
@@ -154,6 +176,7 @@ class AttemptManager:
             self._next_id += 1
             self._attempts.append(attempt)
             self._enforce_limits_locked()
+        self._wake.set()
         self.event_queue.put(("attempt_created", attempt.attempt_id))
         return self.get_attempt(attempt.attempt_id)
 
@@ -194,6 +217,7 @@ class AttemptManager:
             self._attempts.append(attempt)
             self._write_metadata_locked(attempt)
             self._enforce_limits_locked()
+        self._wake.set()
         self.event_queue.put(("attempt_created", attempt.attempt_id))
         self.event_queue.put(("attempt_ready", attempt.attempt_id))
         return self.get_attempt(attempt.attempt_id)  # type: ignore[return-value]
@@ -412,11 +436,7 @@ class AttemptManager:
             self._cancelled_attempt_ids.update(attempt_ids)
             for attempt_id in attempt_ids:
                 self._pending_exports.pop(attempt_id, None)
-                cap = self._video_caps.pop(attempt_id, None)
-                if cap is not None:
-                    cap.release()
-                self._frame_cache.pop(attempt_id, None)
-                self._video_next_index.pop(attempt_id, None)
+                self._forget_decoded_frames_locked(attempt_id)
             self._attempts = [a for a in self._attempts if a.persistent]
             for attempt in attempts:
                 for path in (attempt.temp_video_path, attempt.temp_metadata_path):
@@ -448,11 +468,7 @@ class AttemptManager:
             self._cancelled_attempt_ids.update(target_ids)
             for attempt_id in target_ids:
                 self._pending_exports.pop(attempt_id, None)
-                cap = self._video_caps.pop(attempt_id, None)
-                if cap is not None:
-                    cap.release()
-                self._frame_cache.pop(attempt_id, None)
-                self._video_next_index.pop(attempt_id, None)
+                self._forget_decoded_frames_locked(attempt_id)
             self._attempts = [attempt for attempt in self._attempts if attempt.attempt_id not in target_ids]
             for attempt in targets:
                 for path in (attempt.temp_video_path, attempt.temp_metadata_path):
@@ -526,47 +542,90 @@ class AttemptManager:
             attempt = self._find_locked(attempt_id)
             if attempt is None or attempt.frame_count <= 0:
                 return MediaFrame(None, 0, 0, 0, 0.0)
-            index = max(0, min(attempt.frame_count - 1, frame_index))
-            cached = self._frame_cache.setdefault(attempt_id, OrderedDict())
+            count, fps = attempt.frame_count, attempt.fps
+            index = max(0, min(count - 1, frame_index))
+            cached = self._frame_cache.get(attempt_id, {})
             if index in cached:
-                frame, timestamp = cached.pop(index)
-                cached[index] = (frame, timestamp)
-                return MediaFrame(frame, timestamp, index, attempt.frame_count, attempt.fps)
-            if attempt.packets and index < len(attempt.packets):
-                packet = attempt.packets[index]
-                frame = decode_packet(packet)
-                cached[index] = (frame, packet.timestamp_ns)
-                while len(cached) > self.DECODE_CACHE_FRAMES:
-                    cached.popitem(last=False)
-                return MediaFrame(frame, packet.timestamp_ns, index, attempt.frame_count, attempt.fps)
+                frame, timestamp = cached[index]
+                cached.move_to_end(index)
+                self._frame_cache_order.move_to_end((attempt_id, index))
+                return MediaFrame(frame, timestamp, index, count, fps)
+            packet = attempt.packets[index] if index < len(attempt.packets) else None
             path = attempt.temp_video_path
-            if not path or not path.exists():
-                return MediaFrame(None, 0, index, attempt.frame_count, attempt.fps)
+            timestamps = attempt.capture_timestamps_ns
+            timestamp = packet.timestamp_ns if packet else (
+                timestamps[index] if index < len(timestamps) else
+                attempt.start_timestamp_ns + int(index / max(1.0, fps) * 1e9)
+            )
+        # Decode and disk reads must not block competition state or post-roll.
+        if packet is not None:
+            frame = decode_packet(packet)
+        elif path is not None:
+            frame = read_packet_image(path, index) if path.suffix.lower() == ".avi" else None
+            if frame is None:
+                frame = self._read_legacy_frame(attempt_id, path, index)
+        else:
+            frame = None
+        if frame is None:
+            return MediaFrame(None, 0, index, count, fps)
+        with self._lock:
+            if self._find_locked(attempt_id) is not attempt or self._stop.is_set():
+                return MediaFrame(None, 0, index, count, fps)
+            cached = self._frame_cache.setdefault(attempt_id, OrderedDict())
+            cached[index] = (frame, timestamp)
+            cached.move_to_end(index)
+            self._frame_cache_order[(attempt_id, index)] = None
+            self._frame_cache_order.move_to_end((attempt_id, index))
+            while len(cached) > self.DECODE_CACHE_FRAMES:
+                victim, _ = cached.popitem(last=False)
+                self._frame_cache_order.pop((attempt_id, victim), None)
+            while sum(value[0].nbytes for group in self._frame_cache.values() for value in group.values()) > self.DECODE_CACHE_BYTES:
+                (victim_id, victim_index), _ = self._frame_cache_order.popitem(last=False)
+                self._frame_cache[victim_id].pop(victim_index, None)
+        return MediaFrame(frame, timestamp, index, count, fps)
+
+    def _read_legacy_frame(self, attempt_id: int, path: Path, index: int):
+        with self._codec_lock:
             cap = self._video_caps.get(attempt_id)
             if cap is None or not cap.isOpened():
+                if cap is not None:
+                    cap.release()
                 cap = cv2.VideoCapture(str(path))
                 self._video_caps[attempt_id] = cap
+                self._video_next_index.pop(attempt_id, None)
+            self._video_caps.move_to_end(attempt_id)
+            while len(self._video_caps) > self.MAX_OPEN_DECODERS:
+                victim, decoder = self._video_caps.popitem(last=False)
+                decoder.release()
+                self._video_next_index.pop(victim, None)
             if self._video_next_index.get(attempt_id) != index:
                 cap.set(cv2.CAP_PROP_POS_FRAMES, index)
             ok, frame = cap.read()
-            if not ok:
-                return MediaFrame(None, 0, index, attempt.frame_count, attempt.fps)
-            timestamps = attempt.capture_timestamps_ns
-            timestamp = timestamps[index] if timestamps else attempt.start_timestamp_ns + int(index / max(1.0, attempt.fps) * 1e9)
-            cached[index] = (frame, timestamp)
-            while len(cached) > self.DECODE_CACHE_FRAMES:
-                cached.popitem(last=False)
-            self._video_next_index[attempt_id] = index + 1
-            return MediaFrame(frame, timestamp, index, attempt.frame_count, attempt.fps)
+            if ok:
+                self._video_next_index[attempt_id] = index + 1
+            else:
+                self._video_next_index.pop(attempt_id, None)
+            return frame if ok else None
 
+    def _forget_decoded_frames_locked(self, attempt_id: int) -> None:
+        self._frame_cache.pop(attempt_id, None)
+        for key in list(self._frame_cache_order):
+            if key[0] == attempt_id:
+                self._frame_cache_order.pop(key)
+        with self._codec_lock:
+            cap = self._video_caps.pop(attempt_id, None)
+            if cap:
+                cap.release()
+            self._video_next_index.pop(attempt_id, None)
     def frame_index_at_timestamp(self, attempt_id: int, timestamp_ns: int) -> int:
         with self._lock:
             attempt = self._find_locked(attempt_id)
             if attempt is None or attempt.frame_count <= 0:
                 return 0
             if attempt.packets:
-                # Binary search is unnecessary at <= 5000 packets and avoids a dependency.
-                return min(range(len(attempt.packets)), key=lambda i: abs(attempt.packets[i].timestamp_ns - timestamp_ns))
+                right = min(bisect_left(attempt.packets, timestamp_ns, key=lambda packet: packet.timestamp_ns), len(attempt.packets) - 1)
+                left = max(0, right - 1)
+                return left if timestamp_ns - attempt.packets[left].timestamp_ns <= attempt.packets[right].timestamp_ns - timestamp_ns else right
             timestamps = attempt.capture_timestamps_ns
             if timestamps:
                 right = min(bisect_left(timestamps, timestamp_ns), len(timestamps) - 1)
@@ -597,9 +656,19 @@ class AttemptManager:
             return total
 
     def _loop(self) -> None:
-        while not self._stop.wait(.05):
+        next_cleanup = 0.0
+        while not self._stop.is_set():
+            with self._lock:
+                collecting = any(attempt.state is AttemptState.COLLECTING for attempt in self._attempts)
+            self._wake.wait(.05 if collecting else .5)
+            self._wake.clear()
+            if self._stop.is_set():
+                break
             self._collect_post_roll()
-            self._cleanup()
+            now = time.monotonic()
+            if now >= next_cleanup:
+                self._cleanup()
+                next_cleanup = now + .5
 
     def _collect_post_roll(self) -> None:
         newest = self.ring_buffer.newest()
@@ -645,6 +714,7 @@ class AttemptManager:
 
     def _encode_attempt(self, attempt_id: int, packets: list[FramePacket]) -> None:
         staging_directory: Path | None = None
+        self._storage_slots.acquire()
         try:
             with self._lock:
                 attempt = self._find_locked(attempt_id)
@@ -657,13 +727,14 @@ class AttemptManager:
                 staging_directory = self.persistent_directory / ".incomplete"
                 staging_directory.mkdir(parents=True, exist_ok=True)
                 output_directory = staging_directory
-            result = export_clip(
-                packets,
-                output_directory,
-                preferred_codec=self.config.temp_codec,
-                write_sidecar_json=False,
-                base_name=base_name,
-            )
+            indexed = can_store_packets(packets)
+            if indexed:
+                result = store_packets(packets, output_directory, base_name)
+            else:
+                result = export_clip(
+                    packets, output_directory, preferred_codec=self.config.temp_codec,
+                    write_sidecar_json=False, base_name=base_name,
+                )
             if persistent:
                 final_video = self.persistent_directory / result.video_path.name
                 result.video_path.replace(final_video)
@@ -687,12 +758,18 @@ class AttemptManager:
                 attempt.frame_count = result.frame_count
                 attempt.fps = result.fps
                 attempt.state = AttemptState.READY
+                if not indexed:
+                    warning = "Clip exceeded indexed AVI constraints; fallback codec was used."
+                    attempt.quality_warning = f"{attempt.quality_warning}; {warning}" if attempt.quality_warning else warning
                 attempt.media_start_timestamp_ns = packets[0].timestamp_ns
                 attempt.media_end_timestamp_ns = packets[-1].timestamp_ns
-                # The MP4 uses an average frame rate. Keep source times so
+                # Video containers use an average frame rate. Keep source times so
                 # the main replay and its prefetched projection stay aligned.
                 attempt.capture_timestamps_ns = tuple(packet.timestamp_ns for packet in packets)
-                attempt.packets.clear()  # the durable MP4 now owns the large payload
+                attempt.capture_indices = tuple(packet.capture_index for packet in packets)
+                attempt.source_sequences = tuple(packet.source_sequence for packet in packets)
+                attempt.source_timestamp_ticks = tuple(packet.source_timestamp_ticks for packet in packets)
+                attempt.packets.clear()  # the durable archive now owns the large payload
                 self._write_metadata_locked(attempt)
                 pending = self._pending_exports.pop(attempt_id, None)
             self.event_queue.put(("attempt_ready", attempt_id))
@@ -707,78 +784,63 @@ class AttemptManager:
         finally:
             if staging_directory is not None:
                 try:
-                    for path in staging_directory.glob("recording_*.*"):
+                    for path in staging_directory.glob(f"recording_{attempt_id:04d}.*"):
                         if path.is_file():
                             path.unlink(missing_ok=True)
                 except OSError:
                     pass
+            self._storage_slots.release()
             with self._lock:
                 self._workers.pop(f"attempt-encode-{attempt_id}", None)
 
     def _copy_export(self, attempt_id: int, source: Path, destination: Path, meta_source: Path | None, meta_destination: Path, max_seconds: float | None = None, include_metadata: bool = True, freeze_frame_index: int = 0, time_range: tuple[float, float | None] | None = None) -> None:
+        import zipfile
         video_temp = destination.with_name(destination.stem + ".tmp" + destination.suffix)
-        metadata_temp = meta_destination.with_suffix(meta_destination.suffix + ".tmp")
-        installed_video = False
-        installed_metadata = False
         archive = destination.with_suffix(".zip")
         archive_temp = archive.with_suffix(".zip.tmp")
-        attempt: AttemptSession | None = None
         try:
             clip_info = None
             if time_range is not None:
                 clip_info = self._write_trimmed_export(source, video_temp, None, freeze_frame_index, time_range)
             elif max_seconds is not None and max_seconds > 0:
                 clip_info = self._write_trimmed_export(source, video_temp, max_seconds, freeze_frame_index)
-            else:
-                total_bytes = source.stat().st_size
-                copied_bytes = 0
-                with source.open("rb") as source_file, video_temp.open("wb") as destination_file:
+            video = video_temp if clip_info is not None else source
+            total_bytes = video.stat().st_size
+            copied_bytes = 0
+            next_progress = time.monotonic()
+            with zipfile.ZipFile(archive_temp, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as bundle:
+                with video.open("rb") as source_file, bundle.open(destination.name, "w", force_zip64=True) as member:
                     while True:
                         chunk = source_file.read(1024 * 1024)
                         if not chunk:
                             break
-                        destination_file.write(chunk)
+                        member.write(chunk)
                         copied_bytes += len(chunk)
-                        self.event_queue.put(("attempt_export_progress", (attempt_id, copied_bytes, total_bytes)))
-                shutil.copystat(source, video_temp)
-            video_temp.replace(destination)
-            installed_video = True
-            if include_metadata:
-                if clip_info is not None:
-                    metadata = {"source_attempt_id": attempt_id, "source_video": source.name,
-                                "video_file": destination.name, "export_clip": clip_info}
-                    if meta_source and meta_source.exists():
-                        metadata["source_metadata"] = json.loads(meta_source.read_text(encoding="utf-8"))
-                    metadata_temp.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
-                    metadata_temp.replace(meta_destination)
-                    installed_metadata = True
-                elif meta_source and meta_source.exists():
-                    shutil.copy2(meta_source, metadata_temp)
-                    metadata_temp.replace(meta_destination)
-                    installed_metadata = True
-            import zipfile
-            with zipfile.ZipFile(archive_temp, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as bundle:
-                bundle.write(destination, destination.name)
-                if installed_metadata:
-                    bundle.write(meta_destination, meta_destination.name)
-            archive_temp.replace(archive)
+                        if time.monotonic() >= next_progress:
+                            self.event_queue.put(("attempt_export_progress", (attempt_id, copied_bytes, total_bytes)))
+                            next_progress = time.monotonic() + .1
+                if include_metadata:
+                    if clip_info is not None:
+                        metadata = {"source_attempt_id": attempt_id, "source_video": source.name,
+                                    "video_file": destination.name, "export_clip": clip_info}
+                        if meta_source and meta_source.exists():
+                            metadata["source_metadata"] = json.loads(meta_source.read_text(encoding="utf-8"))
+                        bundle.writestr(meta_destination.name, json.dumps(metadata, indent=2) + "\n")
+                    elif meta_source and meta_source.exists():
+                        bundle.write(meta_source, meta_destination.name)
             with self._lock:
                 attempt = self._find_locked(attempt_id)
                 if attempt is None or attempt_id in self._cancelled_attempt_ids:
                     self._cancelled_attempt_ids.discard(attempt_id)
                     raise RuntimeError("Attempt was removed while export was running")
+                archive_temp.replace(archive)
+                archive_bytes = archive.stat().st_size
+                self.event_queue.put(("attempt_export_progress", (attempt_id, archive_bytes, archive_bytes)))
                 attempt.state = AttemptState.EXPORTED
                 attempt.export_path = archive
                 self._write_metadata_locked(attempt)
-            destination.unlink(missing_ok=True)
-            if installed_metadata:
-                meta_destination.unlink(missing_ok=True)
             self.event_queue.put(("attempt_exported", (attempt_id, archive)))
         except Exception as exc:
-            for path, installed in ((video_temp, False), (metadata_temp, False), (destination, installed_video), (meta_destination, installed_metadata)):
-                if installed or path in (video_temp, metadata_temp):
-                    try: path.unlink(missing_ok=True)
-                    except OSError: pass
             with self._lock:
                 attempt = self._find_locked(attempt_id)
                 if attempt and attempt_id not in self._cancelled_attempt_ids:
@@ -786,9 +848,11 @@ class AttemptManager:
             if attempt is not None:
                 self.event_queue.put(("attempt_error", (attempt_id, str(exc))))
         finally:
-            for path in (video_temp, metadata_temp, archive_temp):
-                try: path.unlink(missing_ok=True)
-                except OSError: pass
+            for path in (video_temp, archive_temp):
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
             with self._lock:
                 self._workers.pop(f"attempt-export-{attempt_id}", None)
 
@@ -864,10 +928,7 @@ class AttemptManager:
         self._retained_over_limit = over_limit
 
     def _delete_locked(self, attempt: AttemptSession) -> None:
-        cap = self._video_caps.pop(attempt.attempt_id, None)
-        if cap: cap.release()
-        self._frame_cache.pop(attempt.attempt_id, None)
-        self._video_next_index.pop(attempt.attempt_id, None)
+        self._forget_decoded_frames_locked(attempt.attempt_id)
         for path in (attempt.temp_video_path, attempt.temp_metadata_path):
             if path:
                 try: path.unlink(missing_ok=True)
@@ -935,6 +996,10 @@ class AttemptManager:
             "media_start_timestamp_ns": attempt.media_start_timestamp_ns,
             "media_end_timestamp_ns": attempt.media_end_timestamp_ns,
             "media_start_wall_time_ns": attempt.media_start_wall_time_ns,
+            "capture_timestamps_ns": attempt.capture_timestamps_ns,
+            "capture_indices": attempt.capture_indices,
+            "source_sequences": attempt.source_sequences,
+            "source_timestamp_ticks": attempt.source_timestamp_ticks,
             "export_path": str(attempt.export_path) if attempt.export_path else None,
             "evidence_raw_path": str(attempt.evidence_raw_path) if attempt.evidence_raw_path else None,
             "evidence_annotated_path": str(attempt.evidence_annotated_path) if attempt.evidence_annotated_path else None,
@@ -1030,6 +1095,10 @@ class AttemptManager:
                 media_start_timestamp_ns=int(data.get("media_start_timestamp_ns", 0)),
                 media_end_timestamp_ns=int(data.get("media_end_timestamp_ns", 0)),
                 media_start_wall_time_ns=int(data.get("media_start_wall_time_ns", 0)),
+                capture_timestamps_ns=tuple(int(value) for value in data.get("capture_timestamps_ns", ())),
+                capture_indices=tuple(data.get("capture_indices", ())),
+                source_sequences=tuple(data.get("source_sequences", ())),
+                source_timestamp_ticks=tuple(data.get("source_timestamp_ticks", ())),
                 markers=[AttemptMarker(int(m["timestamp_ns"]), str(m.get("label", "Marker"))) for m in data.get("markers", [])],
                 export_path=Path(data["export_path"]) if data.get("export_path") else None,
                 evidence_raw_path=Path(data["evidence_raw_path"]) if data.get("evidence_raw_path") else None,

@@ -57,6 +57,7 @@ from .config import (
 )
 from .i18n import Translator
 from .exporter import save_bgr_png
+from .replay_seek import ReplaySeek
 from .hotkeys import HotkeyRouter
 from .legacy_recording_migration import migrate_legacy_recordings
 from .models import AttemptDecision, AttemptSession, AttemptState, TimelineModel
@@ -237,6 +238,8 @@ class MainWindow:
         self._shutdown_started = 0.0
         self._tick_job: str | None = None
         self._last_live_index = -1
+        self._last_preview_at = 0.0
+        self._seek_service = ReplaySeek()
         self._last_replay_key: object = None
         self._last_stats_update = 0.0
         self._last_timeline_update = 0.0
@@ -1366,7 +1369,8 @@ class MainWindow:
         elif self._automatic_capture_settings is not None:
             self._automatic_capture_settings = None
             self.automatic_takeoff.reset()
-        if not suspended and not minimized and live_frame is not None and live_index != self._last_live_index:
+        if not suspended and not minimized and live_frame is not None and live_index != self._last_live_index and now - self._last_preview_at >= 1 / max(1, self._effective_preview_hz()):
+            self._last_preview_at = now
             self._last_live_index = live_index
             preview = self._preview_frame(live_frame)
             show_live = self.live_canvas.winfo_manager() or not self.config.performance.pause_hidden_panels
@@ -1431,12 +1435,32 @@ class MainWindow:
         self._telemetry.record_ui_tick(time.perf_counter() - tick_started)
         self._schedule_tick(media_active and not minimized and not suspended)
 
-    def _paint_frozen_replay(self) -> bool:
+    def _paint_frozen_replay(self, *, synchronous: bool = False) -> bool:
         key = self._playback_key()
         previous = self._last_replay_key
         if key == previous:
             return False
-        media = self.playback.displayed_frame()
+        service = getattr(self, "_seek_service", None)
+        attempt = self.attempts.get_attempt(self.playback.attempt_id or -1) if self.playback.mode is PlaybackMode.ATTEMPT else None
+        if not synchronous and service is not None and attempt is not None and attempt.temp_video_path is not None:
+            index = self.playback.attempt_frame_index
+            media = service.request(key, lambda: self.attempts.get_frame(attempt.attempt_id, index))
+            if media is None:
+                # The selected frame can differ from the last rendered image.
+                # Clear stale evidence until the current generation finishes.
+                if self._displayed_bgr is not None:
+                    self.replay_canvas.set_frame(None)
+                    self._displayed_bgr = None
+                    self._displayed_timestamp_ns = 0
+                return False
+            if media.frame_bgr is None:
+                self._last_replay_key = key
+                self._show_message("Snímek nelze načíst." if self.config.general.language == "cs" else "The selected frame could not be loaded.", 5)
+                return False
+        else:
+            if service is not None:
+                service.invalidate()
+            media = self.playback.displayed_frame()
         if media.frame_bgr is not None:
             self.replay_canvas.set_frame(self._preview_frame(media.frame_bgr))
             self._displayed_bgr = media.frame_bgr
@@ -2111,7 +2135,7 @@ class MainWindow:
         target = stats.target_fps
         if target and stats.captured_frames > 20 and 0 < stats.capture_fps < target * .85:
             issues.append(f"capture {stats.capture_fps:.1f} fps, expected {target:.0f}")
-        if stats.queue_drops: issues.append(f"{stats.queue_drops} dropped frame(s)")
+        if stats.queue_drops + getattr(stats, "source_drops", 0): issues.append(f"{stats.queue_drops + getattr(stats, 'source_drops', 0)} dropped frame(s)")
         if stats.last_error: issues.append(stats.last_error)
         return " · ".join(issues)
 
@@ -2122,8 +2146,9 @@ class MainWindow:
         issues = []
         if target and stats.captured_frames > 20 and 0 < stats.capture_fps < target * .85:
             issues.append(self._t("workspace.fps_warning", current=stats.capture_fps, target=target))
-        if stats.queue_drops:
-            issues.append(self._t("workspace.drop_warning", drops=stats.queue_drops))
+        drops = stats.queue_drops + getattr(stats, "source_drops", 0)
+        if drops:
+            issues.append(self._t("workspace.drop_warning", drops=drops))
         if stats.last_error:
             issues.append(self._t("workspace.camera_error"))
         return "! " + " | ".join(issues) if issues else ""
@@ -2817,7 +2842,10 @@ class MainWindow:
 
     # ----------------------------------------------------------- input/events
     def _process_action_queue(self) -> None:
-        while True:
+        deadline = time.perf_counter() + .004
+        for _ in range(128):
+            if time.perf_counter() >= deadline:
+                return
             try: action, amount = self.action_queue.get_nowait()
             except Empty: return
             if action == "step_frame": self.step_frame(amount)
@@ -2838,7 +2866,10 @@ class MainWindow:
             elif action == "export_attempt": self.export_current_attempt()
 
     def _process_event_queue(self) -> None:
-        while True:
+        deadline = time.perf_counter() + .004
+        for _ in range(128):
+            if time.perf_counter() >= deadline:
+                return
             try: event, payload = self.event_queue.get_nowait()
             except Empty: return
             if event == "attempt_created":
@@ -2864,6 +2895,12 @@ class MainWindow:
                 if cancelled and frames is self._projection_frames and warm_key == self._projection_warm_key:
                     self._projection_warm_key = None
                 self._refresh_projection_preview()
+            elif event == "capture_memory_pressure":
+                self._show_message(
+                    "Replay storage is busy. Previous attempts are retained; retry freeze when storage completes."
+                    if self.config.general.language != "cs" else
+                    "Úložiště záznamů je vytížené. Předchozí pokusy jsou zachovány; zkuste zmrazit záznam po dokončení ukládání.",
+                    10, NoticeSeverity.WARNING)
             elif event == "competition_storage_limit":
                 self._show_message(
                     "Competition recordings exceed cache limits and are being retained. Check available disk space."
@@ -3439,6 +3476,8 @@ class MainWindow:
             self._projection_live_index = self.playback.attempt_frame_index
             self._projection_live_since = time.monotonic() if self._projection_is_visible() else None
         self.playback.go_live(); self._last_replay_key = None
+        if getattr(self, '_seek_service', None) is not None:
+            self._seek_service.invalidate()
         if returning_from_replay:
             self.timeline.animate_return_to_live()
         else:
@@ -3865,7 +3904,7 @@ class MainWindow:
         target_id = self._projection_requested[0]
         if self.playback.mode is PlaybackMode.ATTEMPT and self.playback.attempt_id == target_id:
             self.playback.attempt_frame_index = preview.motion[offset].frame_index
-            self._paint_frozen_replay()
+            self._paint_frozen_replay(synchronous=True)
         self._draw_projection_preview()
         # Play at quarter speed using the source timestamps, including skipped
         # input frames. Bound gaps in case the recording has damaged timing.
@@ -3879,7 +3918,7 @@ class MainWindow:
         target = self._projection_requested
         if target and self.playback.mode is PlaybackMode.ATTEMPT and self.playback.attempt_id == target[0]:
             self.playback.attempt_frame_index = target[1]
-            self._paint_frozen_replay()
+            self._paint_frozen_replay(synchronous=True)
 
     def _cancel_projection_motion(self, *, restore_anchor: bool = False) -> None:
         if restore_anchor and self._projection_motion_offset is not None:
@@ -4142,7 +4181,13 @@ class MainWindow:
             return False
         index = self.playback.attempt_frame_index
         if frame_timestamp_ns is None:
-            frame_timestamp_ns = self.attempts.get_frame(attempt_id, index).timestamp_ns
+            if getattr(self, "_seek_service", None) is not None and attempt.temp_video_path is not None:
+                if self._last_replay_key != self._playback_key() or self._displayed_bgr is None:
+                    self._show_message("Počkejte na načtení vybraného snímku." if self.config.general.language == "cs" else "Wait for the selected frame to load.", 4)
+                    return False
+                frame_timestamp_ns = self._displayed_timestamp_ns
+            else:
+                frame_timestamp_ns = self.attempts.get_frame(attempt_id, index).timestamp_ns
         record = self._persist_attempt_decision(attempt, decision, index, frame_timestamp_ns)
         if record is None:
             return False
@@ -6176,6 +6221,8 @@ class MainWindow:
             try: alive.extend(self.capture.stop(timeout=2.0))
             except Exception: pass
             try: alive.extend(self.background_tasks.stop(timeout=2.0))
+            except Exception: pass
+            try: alive.extend(self._seek_service.stop(timeout=.8))
             except Exception: pass
             try: self.attempts.prepare_for_shutdown(bool(self._shutdown_retention_plan and self._shutdown_retention_plan.recordings))
             except Exception as exc: self._logger.error("session_recording_prepare_failed error=%s", exc)

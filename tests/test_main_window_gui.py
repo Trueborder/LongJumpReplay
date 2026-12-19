@@ -625,9 +625,9 @@ def test_export_dialog_selects_multiple_attempts_and_passes_options(tmp_path, mo
     monkeypatch.setattr(app.attempts, "attempts", lambda: fake_attempts)
     monkeypatch.setattr("src.main_window.trial_is_active", lambda: False)
     queued = []
-    monkeypatch.setattr(app, "_queue_attempt_exports", lambda *args: queued.append(args))
+    monkeypatch.setattr(app, "_queue_attempt_exports", lambda *args, **kwargs: queued.append(args))
     try:
-        app.open_attempt_export_dialog()
+        app.open_attempt_export_dialog(tail=True)
         dialog = next(w for w in root.winfo_children() if isinstance(w, tk.Toplevel))
         def descendants(widget):
             yield widget

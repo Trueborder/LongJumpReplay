@@ -14,6 +14,9 @@ class FramePacket:
     width: int
     height: int
     wall_time_ns: int = 0
+    capture_index: int | None = None
+    source_sequence: int | None = None
+    source_timestamp_ticks: int | None = None
 
     @property
     def size_bytes(self) -> int:
@@ -43,6 +46,8 @@ class CaptureStats:
     source_description: str
     last_error: str
     target_fps: float | None = None
+    source_drops: int = 0
+    shutdown_discards: int = 0
 
 
 class AttemptState(str, Enum):
@@ -131,6 +136,9 @@ class AttemptSession:
     automatic_advisory_engine: str = ""
     automatic_analysis_ms: float = 0.0
     capture_timestamps_ns: tuple[int, ...] = ()
+    capture_indices: tuple[int | None, ...] = ()
+    source_sequences: tuple[int | None, ...] = ()
+    source_timestamp_ticks: tuple[int | None, ...] = ()
 
     @property
     def start_timestamp_ns(self) -> int:

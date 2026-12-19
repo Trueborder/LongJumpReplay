@@ -39,12 +39,16 @@ source.FrameReady += (_, frame) =>
         var slotSize = SlotHeaderBytes + frame.Bgra32.Length;
         var slot = (int)(frame.Sequence % SlotCount);
         var offset = ControlBytes + (long)slot * slotSize;
+        currentView.Write(offset, -1L); // Mark the slot unavailable before replacing its pixels.
+        Thread.MemoryBarrier();
         currentView.Write(offset + 8, frame.TimestampTicks);
         currentView.Write(offset + 16, frame.Width);
         currentView.Write(offset + 20, frame.Height);
         currentView.Write(offset + 24, frame.Bgra32.Length);
         currentView.WriteArray(offset + SlotHeaderBytes, frame.Bgra32, 0, frame.Bgra32.Length);
+        Thread.MemoryBarrier();
         currentView.Write(offset, frame.Sequence);
+        Thread.MemoryBarrier();
         currentView.Write(16, frame.Sequence);
     }
 };

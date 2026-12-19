@@ -60,9 +60,11 @@ def test_projection_tab_follows_two_attempts_and_defers_the_displayed_frame(tmp_
     monkeypatch.setattr(app.thumbnail_worker, "request", lambda *args: thumbnail_requests.append(args))
     observed = {}
     state = "start"
+    initial_geometry = None
+    stable_samples = 0
 
     def drive():
-        nonlocal state
+        nonlocal state, initial_geometry, stable_samples
         cached = app._projection_cached
         canvas = app.projection_canvas
         # Initial pane placement may still be settling before the first
@@ -70,7 +72,11 @@ def test_projection_tab_follows_two_attempts_and_defers_the_displayed_frame(tmp_
         if state != "start" and canvas.winfo_viewable():
             observed.setdefault("viewport_sizes", set()).add(canvas.winfo_geometry())
             observed.setdefault("viewport_trace", set()).add((state, canvas.winfo_geometry(), app.content_pane.sashpos(0)))
-        if state == "start" and len(app.buffer) >= 8:
+        if state == "start":
+            geometry = (canvas.winfo_geometry(), app.content_pane.sashpos(0))
+            stable_samples = stable_samples + 1 if geometry == initial_geometry else 0
+            initial_geometry = geometry
+        if state == "start" and len(app.buffer) >= 8 and stable_samples >= 3 and not app._window_interacting:
             app.freeze_button.invoke()
             first = app.attempts.get_attempt(1)
             app.attempts.set_automatic_advisory(1, "foul", .90, first.freeze_frame_index, None, None, "", "", 0.0)

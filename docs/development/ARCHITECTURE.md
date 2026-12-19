@@ -29,7 +29,8 @@ Tk main thread
 Background workers
 ├─ capture
 ├─ JPEG encoding
-├─ attempt collection/MP4 encoding
+├─ attempt collection/indexed JPEG archival
+├─ latest-request replay seek
 ├─ export
 ├─ Take-off Assist
 └─ Shuttle HID polling
@@ -54,7 +55,7 @@ Background workers
 create_attempt
 → snapshot pre-roll
 → collect post-roll
-→ encode temporary MP4
+→ atomic indexed MJPEG AVI commit (original JPEG packets)
 → READY
 → optional decision/evidence/export
 → retention cleanup or manual deletion
@@ -70,7 +71,7 @@ create_attempt
 
 - Config: JSON, atomic replace.
 - Attempt metadata: JSON sidecars in temporary cache.
-- Attempt video: temporary MP4, with writer fallback where necessary.
+- Attempt video: indexed MJPEG AVI containing original compressed packets; oversized or mixed-resolution clips use the configured compatibility encoder and record a warning. Existing MP4 and AVI recordings remain readable. Full ZIP export streams the existing recording, while time-range export uses the established compatible encoder.
 - Evidence: raw and annotated PNG plus JSON.
 - Event package: optional export bundle.
 
@@ -85,3 +86,11 @@ create_attempt
 - `ExportRecoveryController`
 
 Do not perform a wholesale rewrite. Extract one behavior with tests at a time.
+
+## Proposal B video pipeline
+
+Capture preserves application sequence, source sequence and native timestamp ticks when the backend exposes them. The 240 FPS high-resolution path uses two JPEG workers and publishes completed packets in acquisition order. Raw queue admission uses the configured count and a conservative memory cap; dropped frames remain visible. Native shared-memory publication marks a slot unavailable before rewriting its contents. The native helper is still a latest-frame source and can skip frames; its sequence gaps are now visible.
+
+Pinned clips are committed atomically to standard indexed MJPEG AVI without a second JPEG decode/encode. Capture timestamps and sequence arrays are persisted in the sidecar. A saved attempt's original JPEG can be decoded directly by index, while older recordings use a bounded legacy decoder pool. Decoded cache is globally capped at 128 MiB plus active frame ownership; the attempt manager limits independent writes and rejects additional freezes under pending-packet pressure while keeping already pinned evidence.
+
+The saved-attempt seek worker coalesces outstanding requests and only supplies the current generation. Tk remains the only widget owner. Manual verdicts require the current displayed frame. Projection motion uses its synchronized immediate frame path so source and projected frame remain aligned. Preview rates and queue-draining deadlines are independently governed.
