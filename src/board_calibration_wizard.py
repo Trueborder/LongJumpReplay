@@ -65,6 +65,7 @@ class BoardCalibrationWizard:
         on_confirm: Callable[[ProjectionCalibration, tuple[tuple[float, float], ...]], None],
         on_close: Callable[[], None],
         current_frame_provider: Callable[[], np.ndarray | None] | None = None,
+        source_menu_builder: Callable[[tk.Menu], None] | None = None,
     ) -> None:
         self.master, self.palette = master, palette
         self.t = Translator(language)
@@ -133,6 +134,13 @@ class BoardCalibrationWizard:
         for value, key in (("board", "calibration.board_handles"), ("foul", "calibration.line_handles")):
             ttk.Radiobutton(self.layer_controls, text=self.t(key), value=value, variable=self.layer,
                             command=self._render).pack(side="left", padx=(0, 6))
+
+        if source_menu_builder is not None:
+            self.source_button = ttk.Menubutton(actions, text=self.t("calibration.source"))
+            self.source_menu = tk.Menu(self.source_button, tearoff=False,
+                                       postcommand=lambda: source_menu_builder(self.source_menu))
+            self.source_button.configure(menu=self.source_menu)
+            self.source_button.pack(side="left", padx=(0, 6))
 
         self.tools_button = ttk.Menubutton(actions, text=self.t("calibration.tools"))
         self.tools_button.pack(side="left")

@@ -482,7 +482,7 @@ class MainWindow:
             menu.add_command(label=self._t(key), command=callback,
                              accelerator=self._view_shortcut(action), state=state)
 
-        command(self.export_menu, "menu.export", self.export_current_attempt, "export_attempt")
+        command(self.export_menu, "menu.export", self.open_attempt_export_dialog, "export_attempt")
         command(self.export_menu, "menu.save_frame", self.save_current_frame, "save_frame")
         command(self.export_menu, "menu.export_evidence", self.export_adjudication_package, state=restricted)
         if self.config.competition.event_export_enabled:
@@ -747,6 +747,20 @@ class MainWindow:
         self.camera_menu.add_command(label=self._t("menu.calibration"), command=self.open_board_calibration)
         self.camera_menu.add_command(label=self._t("menu.camera_diagnostics"), command=self.open_camera_diagnostic)
         self.camera_menu.add_command(label=self._t("menu.pause_resume"), command=self.toggle_system_pause)
+
+    def _populate_calibration_source_menu(self, menu: tk.Menu) -> None:
+        menu.delete(0, "end")
+        def change_source(action: Callable[[], None]) -> None:
+            before = deepcopy(self.config.camera)
+            action()
+            if self.config.camera != before and self._board_calibration_wizard is not None:
+                # The settings path restarts the application; never save geometry
+                # against the new source signature while displaying the old one.
+                self._board_calibration_wizard.close()
+        for device in enumerate_camera_devices(self.config.camera.device_index):
+            menu.add_command(label=device.label, command=lambda index=device.index: change_source(lambda: self.select_camera_device(index)))
+        menu.add_separator()
+        menu.add_command(label=self._t("menu.open_video"), command=lambda: change_source(self._open_video_source))
 
     def _open_video_source(self) -> None:
         path = filedialog.askopenfilename(parent=self.root, title=self._t("menu.open_video"),
@@ -2620,7 +2634,7 @@ class MainWindow:
         for row_index, attempt in enumerate(reversed(visible_attempts)):
             iid = str(attempt.attempt_id)
             created = time.strftime("%H:%M:%S", time.localtime(attempt.created_wall_time))
-            ttl = self._t("judge.protected") if attempt.decision is AttemptDecision.REVIEW else (
+            ttl = self._t("judge.protected") if attempt.decision is AttemptDecision.REVIEW or attempt.retain_until_deleted or attempt.competitor_number > 0 else (
                 "Saved" if attempt.persistent else (self._t("common.open") if attempt.selected else self._format_ttl(attempt.seconds_until_expiry(now)))
             )
             media = "Saved" if attempt.persistent and attempt.state in {AttemptState.READY, AttemptState.EXPORTED} else self._media_state_display(attempt.state)
@@ -2848,6 +2862,12 @@ class MainWindow:
                 if cancelled and frames is self._projection_frames and warm_key == self._projection_warm_key:
                     self._projection_warm_key = None
                 self._refresh_projection_preview()
+            elif event == "competition_storage_limit":
+                self._show_message(
+                    "Competition recordings exceed cache limits and are being retained. Check available disk space."
+                    if self.config.general.language != "cs" else
+                    "Záznamy soutěže překročily limit mezipaměti a jsou zachovány. Zkontrolujte volné místo na disku.",
+                    15, NoticeSeverity.WARNING)
             elif event == "attempt_exported":
                 attempt_id, path = payload
                 saved_path = str(Path(path).resolve())
@@ -3387,13 +3407,15 @@ class MainWindow:
             self._show_message(self._t("dialog.decision_required"), 8)
             return False
         self.attempts.set_rotation_completed(attempt.attempt_id, True)
+        completed = RosterAssignment(attempt.competitor_group, attempt.competitor_number,
+                                     attempt.competitor_attempt_number, attempt.competition_phase)
+        selected = self.competition.selected_assignment
         current_athlete = (
             attempt.competitor_group == self.competition.current_group()
             and attempt.competitor_number == self.competition.current_competitor()
+            and (selected is None or selected == completed)
         )
         if current_athlete and (c.auto_advance_on_attempt_complete or (decision_recorded and c.auto_advance_after_decision)):
-            completed = RosterAssignment(attempt.competitor_group, attempt.competitor_number,
-                                         attempt.competitor_attempt_number, attempt.competition_phase)
             next_assignment = self.competition.advance(self.attempts.attempts(), completed)
             if next_assignment is None and not decision_recorded:
                 self._maybe_start_final_round()
@@ -3578,6 +3600,7 @@ class MainWindow:
             self._confirm_board_calibration,
             self._board_calibration_closed,
             lambda: (latest.copy() if (latest := self.capture.latest.get()[0]) is not None else None),
+            self._populate_calibration_source_menu,
         )
 
     def _confirm_board_calibration(
@@ -4370,6 +4393,112 @@ class MainWindow:
         cv2.putText(frame, label, (25, 44), cv2.FONT_HERSHEY_SIMPLEX, .72, (255, 255, 255), 2, cv2.LINE_AA)
         cv2.putText(frame, datetime.now().strftime("%Y-%m-%d %H:%M:%S"), (25, 70), cv2.FONT_HERSHEY_SIMPLEX, .52, (190, 200, 215), 1, cv2.LINE_AA)
 
+    def open_attempt_export_dialog(self) -> None:
+        """Choose recorded attempts and export them sequentially."""
+        cs = self.config.general.language == "cs"
+        text = lambda en, cz: cz if cs else en
+        policy = capabilities_for()
+        if self._evaluation_mode and not policy.permits("video_export"):
+            self._show_message(text("No trial exports remain.", "Ve zkušební verzi již nezbývá žádný export."), 8)
+            return
+        available = [a for a in self.attempts.attempts()
+                     if a.temp_video_path and a.temp_video_path.exists()
+                     and a.state in {AttemptState.READY, AttemptState.EXPORTED}]
+        if not available:
+            self._show_message(text("No completed recordings are available for export.",
+                                    "K exportu nejsou k dispozici žádné dokončené záznamy."), 6)
+            return
+        dialog = tk.Toplevel(self.root)
+        configure_popup(dialog, self.root)
+        dialog.title(text("Export attempts", "Export pokusů"))
+        dialog.geometry("640x510")
+        dialog.transient(self.root)
+        body = ttk.Frame(dialog, padding=16)
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, text=text("Select attempts to export", "Vyberte pokusy k exportu"), style="DialogTitle.TLabel").pack(anchor="w")
+        ttk.Label(body, text=text("Use Ctrl or Shift to select multiple recordings.",
+                                  "Více záznamů vyberete pomocí Ctrl nebo Shift."), style="Muted.TLabel").pack(anchor="w", pady=(2, 6))
+        box = tk.Listbox(body, selectmode="extended", exportselection=False, height=8)
+        box.pack(fill="both", expand=True)
+        for index, attempt in enumerate(available):
+            box.insert("end", f"#{attempt.attempt_id:02d} · {attempt.roster_label} · {attempt.duration_seconds:.1f} s")
+            if attempt.attempt_id == self._selected_action_attempt_id:
+                box.selection_set(index)
+        if not box.curselection():
+            box.selection_set(len(available) - 1)
+        folder = tk.StringVar(dialog, value=str(self._exports_directory()))
+        ttk.Label(body, text=text("Destination", "Cílová složka")).pack(anchor="w", pady=(10, 2))
+        row = ttk.Frame(body); row.pack(fill="x")
+        ttk.Entry(row, textvariable=folder).pack(side="left", fill="x", expand=True)
+        def browse() -> None:
+            chosen = filedialog.askdirectory(parent=dialog, initialdir=folder.get() or str(self._exports_directory()))
+            if chosen:
+                folder.set(chosen)
+        ttk.Button(row, text=text("Browse…", "Procházet…"), command=browse).pack(side="left", padx=(6, 0))
+        options = ttk.Frame(body); options.pack(fill="x", pady=(10, 0))
+        ttk.Label(options, text=text("Maximum minutes (0 = full recording)", "Maximum minut (0 = celý záznam)")).pack(side="left")
+        minutes = tk.StringVar(dialog, value="0")
+        ttk.Entry(options, textvariable=minutes, width=8).pack(side="left", padx=8)
+        metadata = tk.BooleanVar(dialog, value=True)
+        ttk.Checkbutton(body, text=text("Include metadata", "Přiložit metadata"), variable=metadata).pack(anchor="w", pady=(6, 0))
+        ttk.Label(body, text=text("A time limit re-encodes a clip around the frozen frame; the original is kept.",
+                                  "Časový limit znovu zakóduje úsek kolem zmrazeného snímku; originál zůstane zachován."),
+                  style="Muted.TLabel", wraplength=570).pack(anchor="w", pady=(5, 0))
+        error = tk.StringVar(dialog, value="")
+        ttk.Label(body, textvariable=error, wraplength=570).pack(anchor="w")
+        footer = ttk.Frame(body); footer.pack(fill="x", pady=(8, 0))
+        ttk.Button(footer, text=self._t("settings.cancel"), command=dialog.destroy).pack(side="right")
+        def submit() -> None:
+            selected = [available[int(i)].attempt_id for i in box.curselection()]
+            try:
+                value = float(minutes.get().replace(",", "."))
+                if not math.isfinite(value) or value < 0 or value > 10080:
+                    raise ValueError()
+                if not selected or not folder.get().strip():
+                    raise ValueError()
+                if trial_is_active() and len(selected) > trial_exports_remaining():
+                    error.set(text("The selection exceeds your remaining trial exports.",
+                                   "Výběr překračuje počet zbývajících exportů ve zkušební verzi."))
+                    return
+                output = Path(folder.get()).expanduser()
+                output.mkdir(parents=True, exist_ok=True)
+            except (ValueError, OSError):
+                error.set(text("Select attempts, a valid folder and a non-negative number of minutes.",
+                               "Vyberte pokusy, platnou složku a nezáporný počet minut."))
+                return
+            clip_seconds = value * 60 if value else None
+            include_metadata = bool(metadata.get())
+            dialog.destroy()
+            self._queue_attempt_exports(selected, output, clip_seconds, include_metadata)
+        ttk.Button(footer, text=text("Export", "Exportovat"), style="Primary.TButton", command=submit).pack(side="right", padx=(0, 6))
+
+    def _queue_attempt_exports(self, ids: list[int], folder: Path, max_seconds: float | None, include_metadata: bool) -> None:
+        remaining = list(ids)
+        def next_export() -> None:
+            if self._closing or not remaining:
+                return
+            attempt_id = remaining.pop(0)
+            try:
+                requested = self.attempts.request_export(attempt_id, folder, max_seconds=max_seconds, include_metadata=include_metadata)
+            except OSError as exc:
+                self._show_message(str(exc), 8, NoticeSeverity.WARNING)
+                return
+            if not requested:
+                self._show_message(f"Export unavailable: #{attempt_id:02d}", 6)
+                self.root.after(100, next_export)
+                return
+            self._begin_busy(self._t("status.exporting"))
+            def wait_for_export() -> None:
+                if self._closing:
+                    return
+                attempt = self.attempts.get_attempt(attempt_id)
+                if attempt is not None and attempt.state is AttemptState.EXPORTING:
+                    self.root.after(150, wait_for_export)
+                else:
+                    self.root.after(250, next_export)
+            self.root.after(150, wait_for_export)
+        next_export()
+
     def export_current_attempt(self) -> None:
         if self._evaluation_mode and not capabilities_for().permits("video_export"):
             self._show_message("The free trial allows 3 successful exports. Activate a paid license for more.", 8)
@@ -4615,6 +4744,7 @@ class MainWindow:
             competition_phase=assignment.phase if assignment else "qualification",
             quality_warning=warning,
             select=False,
+            retain_until_deleted=self.config.competition.enabled,
         )
         if attempt is None:
             self._show_message(f"⚠ {self._t('assist.automatic.pin_failed')}", 8, NoticeSeverity.WARNING)
@@ -6018,6 +6148,8 @@ class MainWindow:
             except Exception: pass
             try: self.attempts.prepare_for_shutdown(bool(self._shutdown_retention_plan and self._shutdown_retention_plan.recordings))
             except Exception as exc: self._logger.error("session_recording_prepare_failed error=%s", exc)
+            try: alive.extend(self.attempts.stop(timeout=4.0))
+            except Exception as exc: self._logger.error("attempt_manager_stop_failed error=%s", exc)
             try:
                 retention = self._shutdown_retention_plan or RetentionPlan()
                 session_attempts = self.attempts.attempts()

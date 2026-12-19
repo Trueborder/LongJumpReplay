@@ -81,6 +81,11 @@ class CompetitionSession:
         self.config.current_competitor_by_group[group] = max(1, min(count, int(competitor_number)))
         self._selected_assignment = None
 
+    @property
+    def selected_assignment(self) -> RosterAssignment | None:
+        """The operator-selected target, if one has been chosen."""
+        return self._selected_assignment
+
     def select_attempt_cell(self, group: str, competitor_number: int, attempt_number: int) -> RosterAssignment | None:
         """Select an exact empty board cell as the next recording target."""
         if not self.config.enabled or group not in self.enabled_groups():

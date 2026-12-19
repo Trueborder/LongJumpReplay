@@ -4,6 +4,7 @@ from pathlib import Path
 from queue import Queue
 
 import numpy as np
+import cv2
 
 from src.attempts import AttemptManager
 from src.config import AttemptsConfig, ExportConfig
@@ -65,6 +66,19 @@ def test_attempt_is_pinned_then_encoded_and_exported(tmp_path, jpeg_frame):
     assert progress
     assert progress[0][1] == 0
     assert progress[-1][1] == progress[-1][2] == exported.export_path.stat().st_size
+    original_path = ready.temp_video_path
+    original_bytes = original_path.read_bytes()
+    assert manager.request_export(ready.attempt_id, exports, max_seconds=.2, include_metadata=True)
+    clipped = _wait_for(manager, ready.attempt_id, {AttemptState.EXPORTED, AttemptState.ERROR})
+    assert clipped.state is AttemptState.EXPORTED
+    assert original_path.read_bytes() == original_bytes
+    metadata = json.loads(clipped.export_path.with_suffix(".json").read_text(encoding="utf-8"))
+    assert metadata["export_clip"]["reencoded"] is True
+    assert metadata["export_clip"]["frame_count"] < ready.frame_count
+    cap = cv2.VideoCapture(str(clipped.export_path))
+    assert int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) == metadata["export_clip"]["frame_count"]
+    assert cap.read()[0]
+    cap.release()
     manager.stop()
 
 
@@ -231,3 +245,86 @@ def test_stalled_capture_finalizes_partial_post_roll(monkeypatch, tmp_path, jpeg
     assert stalled and stalled.state is AttemptState.ENCODING
     assert 'Post-roll ended early' in stalled.quality_warning
     assert submitted == [attempt.attempt_id]
+
+
+def test_competition_media_survives_expiry_cache_pressure_and_recovery(tmp_path, jpeg_frame):
+    jpeg, _ = jpeg_frame
+    ring = TimeRingBuffer(2, 128)
+    now = time.monotonic_ns()
+    for i in range(12):
+        ring.append(now + i * 10_000_000, jpeg, 160, 90)
+    cache = tmp_path / "cache"
+    config = AttemptsConfig(pre_seconds=.1, post_seconds=0, retention_minutes=1, max_attempts=1, max_cache_gb=.000001)
+    manager = AttemptManager(ring, config, ExportConfig(), cache, Queue())
+    manager.start()
+    created = manager.create_attempt(competitor_group="Boys", competitor_number=1, competitor_attempt_number=1)
+    ready = _wait_for(manager, created.attempt_id, {AttemptState.READY, AttemptState.ERROR})
+    assert ready.state is AttemptState.READY
+    with manager._lock:
+        entry = manager._find_locked(created.attempt_id)
+        entry.selected = False
+        entry.expires_at_wall_time = time.time() - 10
+        manager._write_metadata_locked(entry)
+    manager._cleanup()
+    retained = manager.get_attempt(created.attempt_id)
+    assert retained is not None and retained.temp_video_path.exists()
+    video = retained.temp_video_path
+    manager.stop()
+    recovered = AttemptManager(ring, config, ExportConfig(), cache, Queue())
+    recovered.start()
+    assert recovered.get_attempt(created.attempt_id) is not None
+    assert video.exists()
+    recovered.stop()
+
+
+def test_shutdown_promotes_an_encode_already_started_in_the_cache(tmp_path, jpeg_frame, monkeypatch):
+    from threading import Event
+    import src.attempts as attempts_module
+    jpeg, _ = jpeg_frame
+    ring = TimeRingBuffer(2, 128)
+    now = time.monotonic_ns()
+    for i in range(12):
+        ring.append(now + i * 10_000_000, jpeg, 160, 90)
+    started, resume = Event(), Event()
+    real_export = attempts_module.export_clip
+    def delayed_export(*args, **kwargs):
+        started.set()
+        assert resume.wait(5)
+        return real_export(*args, **kwargs)
+    monkeypatch.setattr(attempts_module, "export_clip", delayed_export)
+    manager = AttemptManager(ring, AttemptsConfig(pre_seconds=.1, post_seconds=0), ExportConfig(),
+                             tmp_path / "cache", Queue(), tmp_path / "recordings")
+    manager.start()
+    created = manager.create_attempt(competitor_group="Boys", competitor_number=1, competitor_attempt_number=1)
+    assert started.wait(5)
+    manager.prepare_for_shutdown(True)
+    resume.set()
+    assert not manager.stop(timeout=5)
+    retained = manager.get_attempt(created.attempt_id)
+    assert retained.persistent and retained.state is AttemptState.READY
+    assert retained.temp_video_path.parent == tmp_path / "recordings"
+    assert retained.temp_video_path.exists()
+    metadata = json.loads(retained.temp_metadata_path.read_text(encoding="utf-8"))
+    assert metadata["video"] == retained.temp_video_path.name
+
+
+def test_unassigned_competition_capture_is_retained_until_explicit_deletion(tmp_path, jpeg_frame):
+    jpeg, _ = jpeg_frame
+    ring = TimeRingBuffer(2, 128)
+    now = time.monotonic_ns()
+    for i in range(12):
+        ring.append(now + i * 10_000_000, jpeg, 160, 90)
+    manager = AttemptManager(ring, AttemptsConfig(pre_seconds=.1, post_seconds=0), ExportConfig(), tmp_path / "cache", Queue())
+    manager.start()
+    created = manager.create_attempt(select=False, retain_until_deleted=True)
+    ready = _wait_for(manager, created.attempt_id, {AttemptState.READY, AttemptState.ERROR})
+    assert ready.state is AttemptState.READY
+    with manager._lock:
+        entry = manager._find_locked(created.attempt_id)
+        entry.expires_at_wall_time = time.time() - 10
+        manager._write_metadata_locked(entry)
+    manager._cleanup()
+    assert manager.get_attempt(created.attempt_id) is not None
+    assert manager.delete(created.attempt_id, force=True)
+    assert manager.get_attempt(created.attempt_id) is None
+    manager.stop()

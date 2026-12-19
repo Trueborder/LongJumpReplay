@@ -605,3 +605,43 @@ def test_status_strip_aligns_right_and_completes_an_overflow_pass():
         assert not strip.reading_message and strip._job is None
     finally:
         root.destroy()
+
+
+def test_export_dialog_selects_multiple_attempts_and_passes_options(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from src.models import AttemptState
+    config = AppConfig()
+    config.camera.source_type = "synthetic"
+    config.shuttle.enabled = False
+    config_path = tmp_path / "config.json"
+    save_config(config, config_path)
+    root = tk.Tk()
+    app = MainWindow(root, config, config_path)
+    media = tmp_path / "source.mp4"
+    media.write_bytes(b"video")
+    fake_attempts = [SimpleNamespace(attempt_id=i, temp_video_path=media, state=AttemptState.READY,
+                                     roster_label=f"Boys {i}", duration_seconds=10.0) for i in (1, 2)]
+    original_attempts = app.attempts.attempts
+    monkeypatch.setattr(app.attempts, "attempts", lambda: fake_attempts)
+    monkeypatch.setattr("src.main_window.trial_is_active", lambda: False)
+    queued = []
+    monkeypatch.setattr(app, "_queue_attempt_exports", lambda *args: queued.append(args))
+    try:
+        app.open_attempt_export_dialog()
+        dialog = next(w for w in root.winfo_children() if isinstance(w, tk.Toplevel))
+        def descendants(widget):
+            yield widget
+            for child in widget.winfo_children():
+                yield from descendants(child)
+        widgets = list(descendants(dialog))
+        selection = next(w for w in widgets if isinstance(w, tk.Listbox))
+        selection.selection_set(0, 1)
+        entries = [w for w in widgets if isinstance(w, ttk.Entry)]
+        entries[0].delete(0, "end"); entries[0].insert(0, str(tmp_path / "output"))
+        entries[1].delete(0, "end"); entries[1].insert(0, "0.5")
+        next(w for w in widgets if isinstance(w, ttk.Button) and w.cget("text") == "Export").invoke()
+        assert queued == [([1, 2], tmp_path / "output", 30.0, True)]
+    finally:
+        monkeypatch.setattr(app.attempts, "attempts", original_attempts)
+        app.close()
+        root.mainloop()

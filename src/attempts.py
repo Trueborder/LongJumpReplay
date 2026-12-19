@@ -55,11 +55,12 @@ class AttemptManager:
         self._stop = Event()
         self._thread: Thread | None = None
         self._workers: dict[str, Thread] = {}
-        self._pending_exports: dict[int, Path] = {}
+        self._pending_exports: dict[int, tuple[Path, float | None, bool]] = {}
         self._video_caps: dict[int, cv2.VideoCapture] = {}
         self._frame_cache: dict[int, OrderedDict[int, tuple[object, int]]] = {}
         self._video_next_index: dict[int, int] = {}
         self._cancelled_attempt_ids: set[int] = set()
+        self._retained_over_limit = False
         self._cache_size_value: int | None = None
         self._cache_size_checked_at = 0.0
     def start(self) -> None:
@@ -109,6 +110,7 @@ class AttemptManager:
         competition_phase: str = "qualification",
         *,
         select: bool | None = None,
+        retain_until_deleted: bool = False,
     ) -> AttemptSession | None:
         newest = self.ring_buffer.newest()
         if newest is None:
@@ -142,6 +144,7 @@ class AttemptManager:
                 media_start_timestamp_ns=packets[0].timestamp_ns,
                 media_end_timestamp_ns=packets[-1].timestamp_ns,
                 selected=select_new,
+                retain_until_deleted=retain_until_deleted or competitor_number > 0,
                 competitor_group=competitor_group,
                 competitor_number=competitor_number,
                 competitor_attempt_number=competitor_attempt_number,
@@ -462,29 +465,34 @@ class AttemptManager:
         self.event_queue.put(("attempts_cleared", len(targets)))
         return len(targets)
 
-    def request_export(self, attempt_id: int, output_directory: Path) -> bool:
+    def request_export(self, attempt_id: int, output_directory: Path, *, max_seconds: float | None = None, include_metadata: bool = True) -> bool:
         output_directory.mkdir(parents=True, exist_ok=True)
         with self._lock:
             attempt = self._find_locked(attempt_id)
             if attempt is None:
                 return False
             if attempt.state in {AttemptState.COLLECTING, AttemptState.ENCODING}:
-                self._pending_exports[attempt_id] = output_directory
+                self._pending_exports[attempt_id] = (output_directory, max_seconds, include_metadata)
                 self.event_queue.put(("message", f"Attempt #{attempt_id:02d} will export after post-roll is complete."))
                 self.event_queue.put(("attempt_export_progress", (attempt_id, 0, None)))
                 return True
-            if not attempt.temp_video_path or not attempt.temp_video_path.exists():
+            if attempt.state is AttemptState.EXPORTING or not attempt.temp_video_path or not attempt.temp_video_path.exists():
                 return False
             attempt.state = AttemptState.EXPORTING
             source = attempt.temp_video_path
             meta_source = attempt.temp_metadata_path
             source_size = source.stat().st_size
             created = time.strftime("%Y-%m-%d_%H-%M-%S", time.localtime(attempt.created_wall_time))
-            destination = output_directory / f"attempt_{attempt_id:02d}_{created}{source.suffix}"
+            suffix = ".mp4" if max_seconds is not None and max_seconds > 0 else source.suffix
+            destination = output_directory / f"attempt_{attempt_id:02d}_{created}{suffix}"
+            if destination.exists() or destination.with_suffix(".json").exists():
+                from uuid import uuid4
+                destination = destination.with_name(destination.stem + "_" + uuid4().hex[:8] + destination.suffix)
+            freeze_frame_index = attempt.freeze_frame_index
             meta_destination = destination.with_suffix(".json")
         name = f"attempt-export-{attempt_id}"
         self.event_queue.put(("attempt_export_progress", (attempt_id, 0, source_size)))
-        worker = Thread(target=self._copy_export, args=(attempt_id, source, destination, meta_source, meta_destination), name=name, daemon=True)
+        worker = Thread(target=self._copy_export, args=(attempt_id, source, destination, meta_source, meta_destination, max_seconds, include_metadata, freeze_frame_index), name=name, daemon=True)
         with self._lock:
             self._workers[name] = worker
         worker.start()
@@ -667,6 +675,13 @@ class AttemptManager:
                     result.video_path.unlink(missing_ok=True)
                     if result.sidecar_path: result.sidecar_path.unlink(missing_ok=True)
                     return
+                if attempt.persistent and not persistent:
+                    # Shutdown can promote a recording while its encoder is
+                    # already working in the temporary cache.
+                    final_video = self.persistent_directory / result.video_path.name.replace("attempt_", "recording_", 1)
+                    final_video.parent.mkdir(parents=True, exist_ok=True)
+                    result.video_path.replace(final_video)
+                    result = replace(result, video_path=final_video)
                 attempt.temp_video_path = result.video_path
                 attempt.temp_metadata_path = None
                 attempt.frame_count = result.frame_count
@@ -682,7 +697,7 @@ class AttemptManager:
                 pending = self._pending_exports.pop(attempt_id, None)
             self.event_queue.put(("attempt_ready", attempt_id))
             if pending:
-                self.request_export(attempt_id, pending)
+                self.request_export(attempt_id, pending[0], max_seconds=pending[1], include_metadata=pending[2])
         except Exception as exc:
             with self._lock:
                 attempt = self._find_locked(attempt_id)
@@ -700,30 +715,43 @@ class AttemptManager:
             with self._lock:
                 self._workers.pop(f"attempt-encode-{attempt_id}", None)
 
-    def _copy_export(self, attempt_id: int, source: Path, destination: Path, meta_source: Path | None, meta_destination: Path) -> None:
-        video_temp = destination.with_suffix(destination.suffix + ".tmp")
+    def _copy_export(self, attempt_id: int, source: Path, destination: Path, meta_source: Path | None, meta_destination: Path, max_seconds: float | None = None, include_metadata: bool = True, freeze_frame_index: int = 0) -> None:
+        video_temp = destination.with_name(destination.stem + ".tmp" + destination.suffix)
         metadata_temp = meta_destination.with_suffix(meta_destination.suffix + ".tmp")
         installed_video = False
         installed_metadata = False
         attempt: AttemptSession | None = None
         try:
-            total_bytes = source.stat().st_size
-            copied_bytes = 0
-            with source.open("rb") as source_file, video_temp.open("wb") as destination_file:
-                while True:
-                    chunk = source_file.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    destination_file.write(chunk)
-                    copied_bytes += len(chunk)
-                    self.event_queue.put(("attempt_export_progress", (attempt_id, copied_bytes, total_bytes)))
-            shutil.copystat(source, video_temp)
+            clip_info = None
+            if max_seconds is not None and max_seconds > 0:
+                clip_info = self._write_trimmed_export(source, video_temp, max_seconds, freeze_frame_index)
+            else:
+                total_bytes = source.stat().st_size
+                copied_bytes = 0
+                with source.open("rb") as source_file, video_temp.open("wb") as destination_file:
+                    while True:
+                        chunk = source_file.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        destination_file.write(chunk)
+                        copied_bytes += len(chunk)
+                        self.event_queue.put(("attempt_export_progress", (attempt_id, copied_bytes, total_bytes)))
+                shutil.copystat(source, video_temp)
             video_temp.replace(destination)
             installed_video = True
-            if meta_source and meta_source.exists():
-                shutil.copy2(meta_source, metadata_temp)
-                metadata_temp.replace(meta_destination)
-                installed_metadata = True
+            if include_metadata:
+                if clip_info is not None:
+                    metadata = {"source_attempt_id": attempt_id, "source_video": source.name,
+                                "video_file": destination.name, "export_clip": clip_info}
+                    if meta_source and meta_source.exists():
+                        metadata["source_metadata"] = json.loads(meta_source.read_text(encoding="utf-8"))
+                    metadata_temp.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
+                    metadata_temp.replace(meta_destination)
+                    installed_metadata = True
+                elif meta_source and meta_source.exists():
+                    shutil.copy2(meta_source, metadata_temp)
+                    metadata_temp.replace(meta_destination)
+                    installed_metadata = True
             with self._lock:
                 attempt = self._find_locked(attempt_id)
                 if attempt is None or attempt_id in self._cancelled_attempt_ids:
@@ -741,7 +769,7 @@ class AttemptManager:
             with self._lock:
                 attempt = self._find_locked(attempt_id)
                 if attempt and attempt_id not in self._cancelled_attempt_ids:
-                    attempt.state, attempt.error = AttemptState.ERROR, str(exc)
+                    attempt.state, attempt.error = AttemptState.READY, str(exc)
             if attempt is not None:
                 self.event_queue.put(("attempt_error", (attempt_id, str(exc))))
         finally:
@@ -751,10 +779,44 @@ class AttemptManager:
             with self._lock:
                 self._workers.pop(f"attempt-export-{attempt_id}", None)
 
+    @staticmethod
+    def _write_trimmed_export(source: Path, destination: Path, max_seconds: float, freeze_frame_index: int) -> dict:
+        """Re-encode a bounded clip around the frozen frame; leave source untouched."""
+        import math
+        if not math.isfinite(max_seconds) or max_seconds <= 0:
+            raise ValueError("Invalid clip duration")
+        cap = cv2.VideoCapture(str(source))
+        writer = None
+        try:
+            fps = float(cap.get(cv2.CAP_PROP_FPS))
+            count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+            width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+            height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+            if not cap.isOpened() or not math.isfinite(fps) or fps <= 0 or count <= 0 or width <= 0 or height <= 0:
+                raise ValueError("Cannot determine video dimensions or duration")
+            length = min(count, max(1, int(max_seconds * fps)))
+            start = max(0, min(count - length, int(freeze_frame_index) - length // 2))
+            cap.set(cv2.CAP_PROP_POS_FRAMES, start)
+            writer = cv2.VideoWriter(str(destination), cv2.VideoWriter_fourcc(*"mp4v"), fps, (width, height))
+            if not writer.isOpened():
+                raise RuntimeError("Cannot open MP4 encoder")
+            for _ in range(length):
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    raise RuntimeError("Video ended before the requested clip was complete")
+                writer.write(frame)
+            return {"start_frame": start, "frame_count": length, "fps": fps,
+                    "freeze_frame_index": max(0, min(length - 1, freeze_frame_index - start)),
+                    "reencoded": True}
+        finally:
+            cap.release()
+            if writer is not None:
+                writer.release()
+
     def _cleanup(self) -> None:
         now = time.time()
         with self._lock:
-            expired = [a for a in self._attempts if not a.persistent and a.expires_at_wall_time <= now and not a.selected and not a.protected and a.decision is not AttemptDecision.REVIEW and a.state not in {AttemptState.COLLECTING, AttemptState.ENCODING, AttemptState.EXPORTING}]
+            expired = [a for a in self._attempts if not a.persistent and not a.retain_until_deleted and a.competitor_number <= 0 and a.expires_at_wall_time <= now and not a.selected and not a.protected and a.decision is not AttemptDecision.REVIEW and a.state not in {AttemptState.COLLECTING, AttemptState.ENCODING, AttemptState.EXPORTING}]
             for attempt in expired:
                 self._delete_locked(attempt)
                 self.event_queue.put(("attempt_deleted", attempt.attempt_id))
@@ -762,7 +824,7 @@ class AttemptManager:
 
     def _enforce_limits_locked(self) -> None:
         def removable() -> Iterable[AttemptSession]:
-            return (a for a in self._attempts if not a.persistent and not a.selected and not a.protected and a.decision is not AttemptDecision.REVIEW and a.state not in {AttemptState.COLLECTING, AttemptState.ENCODING, AttemptState.EXPORTING})
+            return (a for a in self._attempts if not a.persistent and not a.retain_until_deleted and a.competitor_number <= 0 and not a.selected and not a.protected and a.decision is not AttemptDecision.REVIEW and a.state not in {AttemptState.COLLECTING, AttemptState.ENCODING, AttemptState.EXPORTING})
         while len(self._attempts) > self.config.max_attempts:
             victim = next(iter(removable()), None)
             if victim is None: break
@@ -772,6 +834,10 @@ class AttemptManager:
             victim = next(iter(removable()), None)
             if victim is None: break
             self._delete_locked(victim)
+        over_limit = (len(self._attempts) > self.config.max_attempts or self.cache_size_bytes() > limit)
+        if over_limit and not self._retained_over_limit and any((a.retain_until_deleted or a.competitor_number > 0) and not a.persistent for a in self._attempts):
+            self.event_queue.put(("competition_storage_limit", None))
+        self._retained_over_limit = over_limit
 
     def _delete_locked(self, attempt: AttemptSession) -> None:
         cap = self._video_caps.pop(attempt.attempt_id, None)
@@ -820,6 +886,7 @@ class AttemptManager:
             "competition_phase": attempt.competition_phase,
             "rotation_completed": attempt.rotation_completed,
             "counts_for_rotation": attempt.counts_for_rotation,
+            "retain_until_deleted": attempt.retain_until_deleted,
             "quality_warning": attempt.quality_warning,
             "adjudication_record_id": attempt.adjudication_record_id,
             "video": attempt.temp_video_path.name if attempt.temp_video_path else None,
@@ -876,7 +943,7 @@ class AttemptManager:
             data = json.loads(path.read_text(encoding="utf-8"))
             expires = float(data.get("expires_at_wall_time", 0))
             decision = AttemptDecision(data.get("decision", "Not decided").replace("Pending", "Not decided"))
-            if not persistent and expires <= now and decision is not AttemptDecision.REVIEW:
+            if not persistent and not data.get("retain_until_deleted", False) and int(data.get("competitor_number", 0)) <= 0 and expires <= now and decision is not AttemptDecision.REVIEW:
                 path.unlink(missing_ok=True)
                 video_name = data.get("video")
                 if video_name:
@@ -907,6 +974,7 @@ class AttemptManager:
                 competitor_attempt_number=int(data.get("competitor_attempt_number", 0)),
                 competition_phase=str(data.get("competition_phase", "qualification")),
                 persistent=bool(data.get("persistent", persistent)),
+                retain_until_deleted=bool(data.get("retain_until_deleted", False)) or int(data.get("competitor_number", 0)) > 0,
                 rotation_completed=bool(data.get("rotation_completed", False)),
                 counts_for_rotation=bool(data.get("counts_for_rotation", True)),
                 quality_warning=str(data.get("quality_warning", "")),

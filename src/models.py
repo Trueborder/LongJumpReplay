@@ -119,6 +119,7 @@ class AttemptSession:
     error: str = ""
     quality_warning: str = ""
     protected: bool = False
+    retain_until_deleted: bool = False
     selected: bool = False
     adjudication_record_id: str = ""
     automatic_advisory: str = ""

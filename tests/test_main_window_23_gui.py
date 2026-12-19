@@ -290,3 +290,28 @@ def test_near_screen_geometry_is_maximized_instead_of_borderless_floating():
     assert MainWindow._geometry_nearly_fills_screen("1920x1009+0+0", 1920, 1080)
     assert not MainWindow._geometry_nearly_fills_screen("1360x820+100+80", 1920, 1080)
     assert not MainWindow._geometry_nearly_fills_screen("invalid", 1920, 1080)
+
+
+def test_reviewing_an_old_cell_does_not_override_a_new_target_for_same_athlete(tmp_path):
+    config, path = _config(tmp_path)
+    root = tk.Tk(); app = MainWindow(root, config, path); result = {}
+    def freeze():
+        if len(app.buffer) < 8:
+            root.after(30, freeze)
+            return
+        app.toggle_freeze()
+        result["attempt_id"] = app.playback.attempt_id
+        app._select_cell_from_board(1, 2)
+        app.return_live()
+        target = app.competition.assignment_for_current(app.attempts.attempts())
+        result["target"] = (target.competitor_number, target.attempt_number)
+        attempt = app.attempts.get_attempt(result["attempt_id"])
+        result["retained"] = attempt is not None and app.attempts.get_frame(attempt.attempt_id, attempt.freeze_frame_index).frame_bgr is not None
+        result["completed"] = attempt.rotation_completed
+        app.close()
+    root.after(40, freeze)
+    root.after(8000, lambda: root.destroy() if root.winfo_exists() else None)
+    root.mainloop()
+    assert result["target"] == (1, 2)
+    assert result["completed"]
+    assert result["retained"]
