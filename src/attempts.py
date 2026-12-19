@@ -485,7 +485,7 @@ class AttemptManager:
             created = time.strftime("%Y-%m-%d_%H-%M-%S", time.localtime(attempt.created_wall_time))
             suffix = ".mp4" if time_range is not None or (max_seconds is not None and max_seconds > 0) else source.suffix
             destination = output_directory / f"attempt_{attempt_id:02d}_{created}{suffix}"
-            if destination.exists() or destination.with_suffix(".json").exists():
+            if destination.exists() or destination.with_suffix(".json").exists() or destination.with_suffix(".zip").exists():
                 from uuid import uuid4
                 destination = destination.with_name(destination.stem + "_" + uuid4().hex[:8] + destination.suffix)
             freeze_frame_index = attempt.freeze_frame_index
@@ -720,6 +720,8 @@ class AttemptManager:
         metadata_temp = meta_destination.with_suffix(meta_destination.suffix + ".tmp")
         installed_video = False
         installed_metadata = False
+        archive = destination.with_suffix(".zip")
+        archive_temp = archive.with_suffix(".zip.tmp")
         attempt: AttemptSession | None = None
         try:
             clip_info = None
@@ -754,15 +756,24 @@ class AttemptManager:
                     shutil.copy2(meta_source, metadata_temp)
                     metadata_temp.replace(meta_destination)
                     installed_metadata = True
+            import zipfile
+            with zipfile.ZipFile(archive_temp, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as bundle:
+                bundle.write(destination, destination.name)
+                if installed_metadata:
+                    bundle.write(meta_destination, meta_destination.name)
+            archive_temp.replace(archive)
             with self._lock:
                 attempt = self._find_locked(attempt_id)
                 if attempt is None or attempt_id in self._cancelled_attempt_ids:
                     self._cancelled_attempt_ids.discard(attempt_id)
                     raise RuntimeError("Attempt was removed while export was running")
                 attempt.state = AttemptState.EXPORTED
-                attempt.export_path = destination
+                attempt.export_path = archive
                 self._write_metadata_locked(attempt)
-            self.event_queue.put(("attempt_exported", (attempt_id, destination)))
+            destination.unlink(missing_ok=True)
+            if installed_metadata:
+                meta_destination.unlink(missing_ok=True)
+            self.event_queue.put(("attempt_exported", (attempt_id, archive)))
         except Exception as exc:
             for path, installed in ((video_temp, False), (metadata_temp, False), (destination, installed_video), (meta_destination, installed_metadata)):
                 if installed or path in (video_temp, metadata_temp):
@@ -775,7 +786,7 @@ class AttemptManager:
             if attempt is not None:
                 self.event_queue.put(("attempt_error", (attempt_id, str(exc))))
         finally:
-            for path in (video_temp, metadata_temp):
+            for path in (video_temp, metadata_temp, archive_temp):
                 try: path.unlink(missing_ok=True)
                 except OSError: pass
             with self._lock:

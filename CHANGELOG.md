@@ -3,6 +3,7 @@
 ## 6.2.17 - 2026-12-19
 
 - Adds export of a recording between chosen start and end times.
+- Packages exported recordings and optional metadata in ZIP files.
 
 ## 6.2.16 - 2026-12-19
 
