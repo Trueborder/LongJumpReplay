@@ -1,5 +1,12 @@
 # LongJumpReplay changelog
 
+## 6.2.15 - 2026-12-19
+
+- Refreshes calibration automatically and adds camera and file selection.
+- Adds a dedicated Export menu with multi-attempt selection, destination and clip duration options.
+- Preserves competition recordings through cache expiry and improves board rotation when another attempt is selected.
+- Removes the close-session prompt and retains session data during shutdown.
+
 ## 6.2.14 - 2026-12-08
 
 - Prevents a camera startup crash caused by overlapping DirectShow camera probes.
