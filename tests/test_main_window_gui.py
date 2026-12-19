@@ -67,7 +67,7 @@ def test_synthetic_cli_override_does_not_replace_saved_camera_source(tmp_path):
     assert load_config(path).camera.source_type == "camera"
 
 
-def test_main_window_closes_from_live_mode(tmp_path):
+def test_main_window_closes_from_live_mode(tmp_path, monkeypatch):
     config = AppConfig()
     config.camera.source_type = 'synthetic'
     config.camera.width, config.camera.height, config.camera.fps = 320, 180, 120
@@ -80,12 +80,15 @@ def test_main_window_closes_from_live_mode(tmp_path):
     save_config(config, path)
     root = tk.Tk()
     app = MainWindow(root, config, path)
+    monkeypatch.setattr(app, "_show_shutdown_dialog", lambda: (_ for _ in ()).throw(AssertionError("unexpected close dialog")))
     started = time.perf_counter()
     root.after(700, app.close)
     root.after(5500, lambda: root.destroy() if root.winfo_exists() else None)
     root.mainloop()
     assert time.perf_counter() - started < 5
     assert not app.capture.is_running
+    assert all(getattr(app._shutdown_retention_plan, category) for category in
+               ("metadata", "recordings", "exports", "frames", "diagnostics", "temporary"))
 
 
 def test_merged_header_and_recording_actions_stay_visible(tmp_path):

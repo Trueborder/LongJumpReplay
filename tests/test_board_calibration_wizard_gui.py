@@ -115,3 +115,23 @@ def test_calibration_editor_can_replace_startup_snapshot_with_current_camera_fra
     assert "current camera frame" in wizard.status_var.get()
     wizard.skip()
     root.destroy()
+
+
+def test_calibration_refreshes_latest_frame_without_resetting_handles():
+    root = tk.Tk()
+    ThemeManager(root).apply("dark")
+    initial = np.zeros((120, 200, 3), dtype=np.uint8)
+    current = np.full_like(initial, 175)
+    previous = ProjectionCalibration(((.1, .2), (.9, .2), (.9, .8), (.1, .8)), ((.5, .2), (.5, .8)))
+    wizard = BoardCalibrationWizard(root, DARK, "en", initial, (.1, .1, .8, .8), "camera", previous, (),
+                                    lambda *_args: None, lambda: None, lambda: current)
+    board = list(wizard.board)
+    # Exercise the scheduled callback on the Tk thread and cancel its earlier timer.
+    wizard.window.after_cancel(wizard._frame_job)
+    wizard._refresh_frame()
+    assert int(wizard.frame[0, 0, 0]) == 175
+    assert wizard.board == board
+    assert wizard._frame_job is not None
+    wizard.skip()
+    assert wizard._frame_job is None
+    root.destroy()

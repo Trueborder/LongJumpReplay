@@ -90,6 +90,7 @@ class BoardCalibrationWizard:
         self._photo: ImageTk.PhotoImage | None = None
         self._photo_key = None
         self._poll_job = None
+        self._frame_job = None
         self._bounds = (0.0, 0.0, 1.0, 1.0)
 
         self.window = tk.Toplevel(master)
@@ -166,6 +167,22 @@ class BoardCalibrationWizard:
             self.detect()
 
         self._poll_job = self.window.after(40, self._poll_detection)
+        if self.current_frame_provider is not None:
+            self._frame_job = self.window.after(1000, self._refresh_frame)
+
+    def _refresh_frame(self) -> None:
+        """Refresh the image without resetting handles or interrupting detection."""
+        if self._closed:
+            return
+        try:
+            frame = self.current_frame_provider() if self.current_frame_provider else None
+        except Exception:
+            frame = None
+        if frame is not None and frame.ndim == 3 and frame.size and frame.shape[:2] == self.frame.shape[:2]:
+            self.frame = frame.copy()
+            self._photo_key = None
+            self._render()
+        self._frame_job = self.window.after(1000, self._refresh_frame)
 
     def detect(self) -> None:
         self._detect_generation += 1
@@ -469,6 +486,9 @@ class BoardCalibrationWizard:
         self._closed = True
         self._detect_generation += 1
         self.progress.stop()
+        if self._frame_job is not None:
+            self.window.after_cancel(self._frame_job)
+            self._frame_job = None
         if self._poll_job is not None:
             self.window.after_cancel(self._poll_job)
             self._poll_job = None

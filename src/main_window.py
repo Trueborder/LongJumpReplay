@@ -472,6 +472,7 @@ class MainWindow:
         previous = getattr(self, "menubar", None)
         self.menubar = tk.Menu(self.root, tearoff=False)
         self.file_menu = tk.Menu(self.menubar, tearoff=False, postcommand=self._begin_menu_interaction)
+        self.export_menu = tk.Menu(self.menubar, tearoff=False, postcommand=self._begin_menu_interaction)
         self.competition_menu = tk.Menu(self.menubar, tearoff=False, postcommand=self._begin_menu_interaction)
         self.replay_menu = tk.Menu(self.menubar, tearoff=False, postcommand=self._prepare_replay_menu)
         restricted = "disabled" if self._evaluation_mode and not capabilities_for().permits("competition_setup") else "normal"
@@ -481,12 +482,11 @@ class MainWindow:
             menu.add_command(label=self._t(key), command=callback,
                              accelerator=self._view_shortcut(action), state=state)
 
-        command(self.file_menu, "menu.export", self.export_current_attempt, "export_attempt")
-        command(self.file_menu, "menu.save_frame", self.save_current_frame, "save_frame")
-        command(self.file_menu, "menu.export_evidence", self.export_adjudication_package, state=restricted)
+        command(self.export_menu, "menu.export", self.export_current_attempt, "export_attempt")
+        command(self.export_menu, "menu.save_frame", self.save_current_frame, "save_frame")
+        command(self.export_menu, "menu.export_evidence", self.export_adjudication_package, state=restricted)
         if self.config.competition.event_export_enabled:
-            command(self.file_menu, "menu.export_event", self.export_competition_package, state=restricted)
-        self.file_menu.add_separator()
+            command(self.export_menu, "menu.export_event", self.export_competition_package, state=restricted)
         command(self.file_menu, "menu.recordings_folder", self.open_recordings_folder)
         command(self.file_menu, "menu.exports", self.open_exports_folder)
         command(self.file_menu, "menu.clear", self.clear_all_recordings, "clear_all_recordings")
@@ -571,7 +571,7 @@ class MainWindow:
         self.help_menu.add_command(label=self._t("menu.check_updates"), command=self.check_for_updates)
         self.help_menu.add_separator()
         self.help_menu.add_command(label=self._t("menu.about"), command=lambda: show_themed_info(self.root, self._t("menu.about"), f"Long Jump Replay {__version__}\nLive video review for long-jump take-off decisions."))
-        for label, menu in (("file", self.file_menu), ("competition", self.competition_menu),
+        for label, menu in (("file", self.file_menu), ("export_menu", self.export_menu), ("competition", self.competition_menu),
                             ("replay", self.replay_menu), ("camera", self.camera_menu),
                             ("view", self.view_menu), ("help", self.help_menu)):
             self.menubar.add_cascade(label=self._t(f"menu.{label}"), menu=menu)
@@ -780,11 +780,8 @@ class MainWindow:
         header.grid(row=0, column=1, sticky="ne")
         header.columnconfigure(0, weight=1)
         self.input_status_label = ttk.Label(header, textvariable=self.camera_var, style="Status.TLabel", anchor="e", width=1)
-        self.input_status_label.grid(row=2, column=0, columnspan=7, sticky="ew")
         self.capture_state_label = ttk.Label(header, textvariable=self.capture_state_var, style="ContextTitle.TLabel")
-        self.capture_state_label.grid(row=1, column=0, columnspan=4, sticky="e")
         self.competition_state_label = ttk.Label(header, textvariable=self.competition_state_var, style="ContextTitle.TLabel")
-        self.competition_state_label.grid(row=1, column=4, columnspan=3, sticky="e", padx=(SPACE_S, 0))
         self.timer_frame = tk.Frame(header, borderwidth=0, highlightthickness=1, cursor="hand2")
         self.timer_frame.grid(row=0, column=6, padx=(8, 0))
         self.timer_prefix_label = tk.Label(self.timer_frame, textvariable=self.timer_prefix_var, borderwidth=0, cursor="hand2", font=("Segoe UI Semibold", 10))
@@ -1499,14 +1496,6 @@ class MainWindow:
         row, column = (1, 0) if stacked else (0, 1)
         if int(technical.grid_info()["row"]) != row:
             technical.grid_configure(row=row, column=column, sticky="ew" if stacked else "ne")
-            if stacked:
-                self.input_status_label.grid_configure(row=0, column=0, columnspan=1, sticky="ew")
-                self.capture_state_label.grid_configure(row=0, column=1, columnspan=1, padx=SPACE_S)
-                self.competition_state_label.grid_configure(row=0, column=2, columnspan=1, padx=SPACE_S)
-            else:
-                self.input_status_label.grid_configure(row=2, column=0, columnspan=7, sticky="ew")
-                self.capture_state_label.grid_configure(row=1, column=0, columnspan=4, padx=0)
-                self.competition_state_label.grid_configure(row=1, column=4, columnspan=3, padx=(SPACE_S, 0))
         clock_visible = width >= 1400 or self.theme.tk_scaling <= 1.4
         if clock_visible != bool(self.clock_label.winfo_manager()):
             self.clock_label.grid() if clock_visible else self.clock_label.grid_remove()
@@ -5956,10 +5945,9 @@ class MainWindow:
         return result["plan"]
     def close(self, *, restart_command: list[str] | None = None) -> None:
         if self._closing: return
-        retention = self._show_shutdown_dialog()
-        if retention is None:
-            return
-        self._shutdown_retention_plan = retention
+        self._shutdown_retention_plan = RetentionPlan(
+            metadata=True, recordings=True, exports=True, frames=True, diagnostics=True, temporary=True
+        )
         self._restart_command = restart_command
         self._closing = True
         self._cancel_projection_worker()
