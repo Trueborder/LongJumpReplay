@@ -605,7 +605,10 @@ class CaptureEngine:
 
     def _encoder_loop(self) -> None:
         params = [cv2.IMWRITE_JPEG_QUALITY, self.buffer_config.jpeg_quality]
-        parallel = 2 if self.camera_config.fps >= 200 and self.camera_config.width * self.camera_config.height >= 1280 * 720 else 1
+        pixels = self.camera_config.width * self.camera_config.height
+        parallel = 1
+        if self.camera_config.fps >= 200 and pixels >= 1280 * 720:
+            parallel = 3 if pixels >= 1920 * 1080 and (os.cpu_count() or 1) >= 8 else 2
         if parallel == 1:
             while not self._stop_event.is_set() or not self._raw_queue.empty():
                 try:

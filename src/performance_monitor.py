@@ -85,6 +85,7 @@ class PerformanceSample:
     cpu_percent: float
     process_ram_mb: float
     system_ram_percent: float
+    source_drops: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,7 +141,7 @@ class PerformanceMonitor:
             buffer_seconds=buffer.duration_seconds, buffer_memory_mb=buffer.memory_bytes / 1024 ** 2,
             cache_gb=cache_bytes / 1024 ** 3, disk_free_gb=free, ui_p95_ms=float(ui_p95_ms),
             cpu_percent=cpu_percent, process_ram_mb=process_ram_mb,
-            system_ram_percent=system_ram_percent,
+            system_ram_percent=system_ram_percent, source_drops=capture.source_drops,
         )
         self.samples.append(item)
         return item

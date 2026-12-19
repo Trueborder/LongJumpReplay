@@ -16,6 +16,7 @@ class PerformanceView(ttk.Frame):
         ("encode_fps", "Buffer FPS", "FPS bufferu", "{:.1f}"),
         ("queue_depth", "Encoder queue", "Fronta enkodéru", "{:.0f}"),
         ("queue_drops", "Queue drops", "Výpadky fronty", "{:.0f}"),
+        ("source_drops", "Source gaps", "Výpadky zdroje", "{:.0f}"),
         ("read_failures", "Read failures", "Chyby čtení", "{:.0f}"),
         ("encode_failures", "Encode failures", "Chyby enkodéru", "{:.0f}"),
         ("buffer_seconds", "Replay buffer", "Replay buffer", "{:.1f} s"),
@@ -115,7 +116,7 @@ class PerformanceView(ttk.Frame):
             self._value_vars[key].set(self._triple(summary.current, summary.average_60s, summary.average_10m, template))
         if capture.last_error:
             self._health_var.set(f"✕  {capture.last_error}")
-        elif capture.queue_drops or capture.queue_depth > max(8, queue_capacity // 2):
+        elif capture.queue_drops or capture.source_drops or capture.queue_depth > max(8, queue_capacity // 2):
             self._health_var.set(self._txt("⚠  Capture pressure detected — review the graphs", "⚠  Zjištěno zatížení snímání — zkontrolujte grafy"))
         elif capture.captured_frames:
             self._health_var.set(self._txt(

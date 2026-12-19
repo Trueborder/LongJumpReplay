@@ -45,6 +45,8 @@ class VideoCanvas(tk.Canvas):
         self.palette = palette
         self.language = normalize_language(language)
         self._frame: np.ndarray | None = None
+        self._prepared_rgb: np.ndarray | None = None
+        self._prepared_viewport: tuple[int, int] | None = None
         self._photo: ImageTk.PhotoImage | None = None
         self._status_text = tr(self.language, "overlay.waiting_video")
         self._status_color = palette["muted"]
@@ -116,7 +118,21 @@ class VideoCanvas(tk.Canvas):
 
     def set_frame(self, frame_bgr: np.ndarray | None) -> None:
         self._frame = frame_bgr
+        self._prepared_rgb = None
+        self._prepared_viewport = None
         self.request_render()
+
+    def set_prepared_frame(self, frame_bgr: np.ndarray, viewport: tuple[int, int] | None,
+                           rgb: np.ndarray | None) -> None:
+        self._frame = frame_bgr
+        self._prepared_viewport = viewport
+        self._prepared_rgb = rgb
+        self.request_render()
+
+    def preview_target(self) -> tuple[int, int] | None:
+        if self.zoom != 1.0 or self.pan_x != 0.0 or self.pan_y != 0.0:
+            return None
+        return max(2, self.winfo_width()), max(2, self.winfo_height())
 
     def set_status(self, text: str, color: str | None = None, secondary: str = "") -> None:
         status_color = color or self.palette["muted"]
@@ -242,12 +258,17 @@ class VideoCanvas(tk.Canvas):
             source = self._frame[sy0:sy1, sx0:sx1]
             render_width = max(1, round((sx1 - sx0) * scale))
             render_height = max(1, round((sy1 - sy0) * scale))
-            resized = cv2.resize(
-                source,
-                (render_width, render_height),
-                interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR,
-            )
-            rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
+            if (self._prepared_rgb is not None and self._prepared_viewport == (w, h)
+                    and self.zoom == 1.0 and self.pan_x == 0.0 and self.pan_y == 0.0
+                    and (sx0, sy0, sx1, sy1) == (0, 0, fw, fh)
+                    and self._prepared_rgb.shape[:2] == (render_height, render_width)):
+                rgb = self._prepared_rgb
+            else:
+                resized = cv2.resize(
+                    source, (render_width, render_height),
+                    interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR,
+                )
+                rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
             self._photo = ImageTk.PhotoImage(Image.fromarray(rgb))
             render_cx = left + sx0 * scale + render_width / 2
             render_cy = top + sy0 * scale + render_height / 2

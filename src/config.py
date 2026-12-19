@@ -166,7 +166,7 @@ class CompetitionConfig:
 
 @dataclass(slots=True)
 class DisplayConfig:
-    refresh_hz: int = 60  # retained for compatibility; performance.preview_refresh_hz is authoritative
+    refresh_hz: int = 30  # retained for compatibility; performance.preview_refresh_hz is authoritative
     fullscreen: bool = False
     theme: str = "system"  # system | dark | light
     layout: str = "replay_pip"  # replay_pip | side_by_side | replay_only | live_only | comparison | board_detail
@@ -210,7 +210,7 @@ def clamp_display_panel_sizes(display: DisplayConfig) -> None:
 @dataclass(slots=True)
 class PerformanceConfig:
     preset: str = "balanced"  # quiet | balanced | high | evidence | custom
-    preview_refresh_hz: int = 60
+    preview_refresh_hz: int = 30
     timeline_refresh_hz: int = 30
     status_refresh_hz: int = 4
     attempts_refresh_hz: int = 3
@@ -235,8 +235,8 @@ PERFORMANCE_PRESETS: dict[str, dict[str, Any]] = {
         "assist_width": 128,
     },
     "balanced": {
-        "preview_refresh_hz": 60,
-        "timeline_refresh_hz": 60,
+        "preview_refresh_hz": 30,
+        "timeline_refresh_hz": 30,
         "status_refresh_hz": 4,
         "attempts_refresh_hz": 3,
         "preview_scale": 1.0,

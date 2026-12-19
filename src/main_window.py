@@ -58,6 +58,7 @@ from .config import (
 from .i18n import Translator
 from .exporter import save_bgr_png
 from .replay_seek import ReplaySeek
+from .live_preview import LivePreviewPreparer
 from .hotkeys import HotkeyRouter
 from .legacy_recording_migration import migrate_legacy_recordings
 from .models import AttemptDecision, AttemptSession, AttemptState, TimelineModel
@@ -150,6 +151,9 @@ class MainWindow:
 
         report("Preparing application state…", 0, 8)
         self.root = root
+        # Avoid OpenCV oversubscribing the camera, encoder and preview workers.
+        # Set the process-wide native pool before starting any frame processing.
+        cv2.setNumThreads(max(1, min(2, cv2.getNumThreads())))
         self.config = config
         initial_trial = capabilities_for()
         paid_authorized = current_authorization()[0]
@@ -240,6 +244,7 @@ class MainWindow:
         self._last_live_index = -1
         self._last_preview_at = 0.0
         self._seek_service = ReplaySeek()
+        self._live_preview_preparer = LivePreviewPreparer()
         self._last_replay_key: object = None
         self._last_stats_update = 0.0
         self._last_timeline_update = 0.0
@@ -1369,19 +1374,30 @@ class MainWindow:
         elif self._automatic_capture_settings is not None:
             self._automatic_capture_settings = None
             self.automatic_takeoff.reset()
-        if not suspended and not minimized and live_frame is not None and live_index != self._last_live_index and now - self._last_preview_at >= 1 / max(1, self._effective_preview_hz()):
-            self._last_preview_at = now
-            self._last_live_index = live_index
-            preview = self._preview_frame(live_frame)
-            show_live = self.live_canvas.winfo_manager() or not self.config.performance.pause_hidden_panels
-            if show_live:
-                self.live_canvas.set_frame(preview)
-            if self.playback.mode is PlaybackMode.LIVE:
-                self.replay_canvas.set_frame(preview)
-                self._displayed_bgr = live_frame
-                self._displayed_timestamp_ns = live_ts
-                self._last_replay_key = ("live", live_index)
-                self._update_auxiliary_views()
+        if not suspended and not minimized and live_frame is not None:
+            show_live = bool(self.live_canvas.winfo_manager()) or not self.config.performance.pause_hidden_panels
+            show_replay = self.playback.mode is PlaybackMode.LIVE
+            prepared = self._live_preview_preparer.take()
+            if (prepared is not None and prepared.capture is self.capture
+                    and time.monotonic_ns() - prepared.timestamp_ns < 500_000_000):
+                if show_live:
+                    target = self.live_canvas.preview_target()
+                    self.live_canvas.set_prepared_frame(prepared.preview, target, prepared.images.get(target))
+                if show_replay:
+                    target = self.replay_canvas.preview_target()
+                    self.replay_canvas.set_prepared_frame(prepared.preview, target, prepared.images.get(target))
+                    self._displayed_bgr = prepared.original
+                    self._displayed_timestamp_ns = prepared.timestamp_ns
+                    self._last_replay_key = ("live", prepared.index)
+                    self._update_auxiliary_views()
+            if ((show_live or show_replay) and live_index != self._last_live_index
+                    and now - self._last_preview_at >= 1 / max(1, self._effective_preview_hz())):
+                self._last_preview_at = now
+                self._last_live_index = live_index
+                targets = tuple(target for canvas, visible in ((self.live_canvas, show_live), (self.replay_canvas, show_replay))
+                                if visible and (target := canvas.preview_target()) is not None)
+                self._live_preview_preparer.submit(self.capture, live_index, live_ts, live_frame,
+                                                   float(self.config.performance.preview_scale), targets)
 
         if self._camera_starting and live_frame is None:
             self._maybe_select_available_camera()
@@ -5940,6 +5956,7 @@ class MainWindow:
                 f"{label('JPEG buffer', 'JPEG buffer')}: {capture.encode_fps:.2f} FPS",
                 f"{label('Average JPEG encode', 'Průměrné kódování JPEG')}: {capture.average_encode_ms:.2f} ms",
                 f"{label('Queue drops', 'Zahozené snímky ve frontě')}: {capture.queue_drops}",
+                f"{label('Source gaps', 'Výpadky zdroje')}: {capture.source_drops}",
                 f"{label('Live buffer', 'Živý buffer')}: {buffer.frame_count} / {buffer.duration_seconds:.2f} s / {buffer.memory_bytes / 1024**2:.1f} MB",
                 f"{label('Last error', 'Poslední chyba')}: {capture.last_error or '—'}",
                 "",
@@ -6222,6 +6239,8 @@ class MainWindow:
             except Exception: pass
             try: alive.extend(self.background_tasks.stop(timeout=2.0))
             except Exception: pass
+            try: alive.extend(self._live_preview_preparer.stop(timeout=.8))
+            except Exception: pass
             try: alive.extend(self._seek_service.stop(timeout=.8))
             except Exception: pass
             try: self.attempts.prepare_for_shutdown(bool(self._shutdown_retention_plan and self._shutdown_retention_plan.recordings))
@@ -6249,6 +6268,9 @@ class MainWindow:
                 self.session_store.apply_retention(retention, external_recordings=session_recordings)
             except Exception as exc:
                 self._logger.error("session_close_failed error=%s", exc)
+            if "capture" not in alive and "jpeg-encoder" not in alive:
+                self.buffer.clear()
+                self.capture.latest.clear()
             self.event_queue.put(("shutdown_done", alive))
         Thread(target=worker, name="shutdown-manager", daemon=True).start(); self.root.after(40, self._poll_shutdown)
 

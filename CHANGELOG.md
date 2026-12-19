@@ -5,7 +5,8 @@
 - Preserves eligible retained JPEG frames directly in indexed MJPEG recordings, with older recordings still readable.
 - Uses ordered parallel JPEG encoding for high-frame-rate capture and caps the raw backlog and decoded replay cache.
 - Preserves frame timestamps and source sequence information in recording metadata.
-- Moves saved-attempt seeking to a latest-request worker and reduces redundant preview and background updates.
+- Moves saved-attempt seeking and live preview preparation to bounded latest-request workers.
+- Reduces OpenCV thread contention and uses 30 Hz presentation in the Balanced profile while retaining full camera evidence cadence.
 - Streams full recordings directly into ZIP and reports accurate archive completion.
 
 ## 6.2.17 - 2026-12-19
