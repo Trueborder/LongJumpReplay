@@ -484,6 +484,7 @@ class MainWindow:
 
         command(self.export_menu, "menu.export", self.open_attempt_export_dialog, "export_attempt")
         self.export_menu.add_command(label=("Exportovat konec záznamu…" if self.config.general.language == "cs" else "Export recording ending…"), command=lambda: self.open_attempt_export_dialog(tail=True))
+        self.export_menu.add_command(label=("Exportovat časový úsek…" if self.config.general.language == "cs" else "Export recording time range…"), command=lambda: self.open_attempt_export_dialog(time_range=True))
         command(self.export_menu, "menu.save_frame", self.save_current_frame, "save_frame")
         command(self.export_menu, "menu.export_evidence", self.export_adjudication_package, state=restricted)
         if self.config.competition.event_export_enabled:
@@ -4394,7 +4395,7 @@ class MainWindow:
         cv2.putText(frame, label, (25, 44), cv2.FONT_HERSHEY_SIMPLEX, .72, (255, 255, 255), 2, cv2.LINE_AA)
         cv2.putText(frame, datetime.now().strftime("%Y-%m-%d %H:%M:%S"), (25, 70), cv2.FONT_HERSHEY_SIMPLEX, .52, (190, 200, 215), 1, cv2.LINE_AA)
 
-    def open_attempt_export_dialog(self, *, tail: bool = False) -> None:
+    def open_attempt_export_dialog(self, *, tail: bool = False, time_range: bool = False) -> None:
         """Choose recorded attempts and export them sequentially."""
         cs = self.config.general.language == "cs"
         text = lambda en, cz: cz if cs else en
@@ -4411,7 +4412,7 @@ class MainWindow:
             return
         dialog = tk.Toplevel(self.root)
         configure_popup(dialog, self.root)
-        dialog.title(text("Export recording ending", "Export konce záznamu") if tail else text("Export attempts", "Export pokusů"))
+        dialog.title(text("Export recording time range", "Export časového úseku") if time_range else text("Export recording ending", "Export konce záznamu") if tail else text("Export attempts", "Export pokusů"))
         dialog.geometry("640x510")
         dialog.transient(self.root)
         body = ttk.Frame(dialog, padding=16)
@@ -4444,6 +4445,25 @@ class MainWindow:
             ttk.Label(body, text=text("Exports up to the available duration, ending at the last frame. The clip is re-encoded; the original is kept.",
                                       "Exportuje dostupnou délku až do posledního snímku. Úsek se znovu zakóduje; originál zůstane zachován."),
                       style="Muted.TLabel", wraplength=570).pack(anchor="w", pady=(5, 0))
+        start_time = tk.StringVar(dialog, value="00:00:00.000")
+        end_time = tk.StringVar(dialog, value="")
+        if time_range:
+            row = ttk.Frame(body); row.pack(fill="x", pady=(10, 0))
+            ttk.Label(row, text=text("Start", "Začátek")).pack(side="left")
+            ttk.Entry(row, textvariable=start_time, width=15).pack(side="left", padx=6)
+            ttk.Label(row, text=text("End", "Konec")).pack(side="left")
+            ttk.Entry(row, textvariable=end_time, width=15).pack(side="left", padx=6)
+            ttk.Label(body, text=text("Time from recording start, HH:MM:SS.mmm or seconds. Empty end means the last frame.",
+                                      "Čas od začátku záznamu, HH:MM:SS.mmm nebo sekundy. Prázdný konec znamená poslední snímek."),
+                      style="Muted.TLabel", wraplength=570).pack(anchor="w", pady=(4, 0))
+        def parse_time(raw: str) -> float:
+            parts = raw.strip().replace(",", ".").split(":")
+            if not 1 <= len(parts) <= 3:
+                raise ValueError()
+            values = [float(part) for part in parts]
+            if any(not math.isfinite(v) or v < 0 for v in values) or any(v >= 60 for v in values[1:]):
+                raise ValueError()
+            return sum(v * 60 ** i for i, v in enumerate(reversed(values)))
         metadata = tk.BooleanVar(dialog, value=True)
         ttk.Checkbutton(body, text=text("Include metadata", "Přiložit metadata"), variable=metadata).pack(anchor="w", pady=(6, 0))
         error = tk.StringVar(dialog, value="")
@@ -4456,6 +4476,15 @@ class MainWindow:
                 value = float(minutes.get().replace(",", "."))
                 if not math.isfinite(value) or value < 0 or value > 10080 or (tail and value <= 0):
                     raise ValueError()
+                bounds = None
+                if time_range:
+                    start = parse_time(start_time.get())
+                    end = parse_time(end_time.get()) if end_time.get().strip() else None
+                    if end is not None and end <= start:
+                        raise ValueError()
+                    if any(start >= available[int(i)].frame_count / max(1, available[int(i)].fps) for i in box.curselection()):
+                        raise ValueError()
+                    bounds = (start, end)
                 if not selected or not folder.get().strip():
                     raise ValueError()
                 if trial_is_active() and len(selected) > trial_exports_remaining():
@@ -4465,23 +4494,23 @@ class MainWindow:
                 output = Path(folder.get()).expanduser()
                 output.mkdir(parents=True, exist_ok=True)
             except (ValueError, OSError):
-                error.set(text("Select attempts, a valid folder and a non-negative number of minutes.",
-                               "Vyberte pokusy, platnou složku a nezáporný počet minut."))
+                error.set(text("Check the selection, destination and time range. End must follow start.",
+                               "Zkontrolujte výběr, složku a časový úsek. Konec musí být za začátkem."))
                 return
             clip_seconds = value * 60 if value else None
             include_metadata = bool(metadata.get())
             dialog.destroy()
-            self._queue_attempt_exports(selected, output, clip_seconds, include_metadata)
+            self._queue_attempt_exports(selected, output, clip_seconds, include_metadata, time_range=bounds)
         ttk.Button(footer, text=text("Export", "Exportovat"), style="Primary.TButton", command=submit).pack(side="right", padx=(0, 6))
 
-    def _queue_attempt_exports(self, ids: list[int], folder: Path, max_seconds: float | None, include_metadata: bool) -> None:
+    def _queue_attempt_exports(self, ids: list[int], folder: Path, max_seconds: float | None, include_metadata: bool, *, time_range: tuple[float, float | None] | None = None) -> None:
         remaining = list(ids)
         def next_export() -> None:
             if self._closing or not remaining:
                 return
             attempt_id = remaining.pop(0)
             try:
-                requested = self.attempts.request_export(attempt_id, folder, max_seconds=max_seconds, include_metadata=include_metadata)
+                requested = self.attempts.request_export(attempt_id, folder, max_seconds=max_seconds, include_metadata=include_metadata, time_range=time_range)
             except OSError as exc:
                 self._show_message(str(exc), 8, NoticeSeverity.WARNING)
                 return
