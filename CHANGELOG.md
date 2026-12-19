@@ -1,5 +1,9 @@
 # LongJumpReplay changelog
 
+## 6.2.16 - 2026-12-19
+
+- Separates full attempt export from exporting the last selected minutes of a recording.
+
 ## 6.2.15 - 2026-12-19
 
 - Refreshes calibration automatically and adds camera and file selection.

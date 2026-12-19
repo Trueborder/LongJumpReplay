@@ -483,6 +483,7 @@ class MainWindow:
                              accelerator=self._view_shortcut(action), state=state)
 
         command(self.export_menu, "menu.export", self.open_attempt_export_dialog, "export_attempt")
+        self.export_menu.add_command(label=("Exportovat konec záznamu…" if self.config.general.language == "cs" else "Export recording ending…"), command=lambda: self.open_attempt_export_dialog(tail=True))
         command(self.export_menu, "menu.save_frame", self.save_current_frame, "save_frame")
         command(self.export_menu, "menu.export_evidence", self.export_adjudication_package, state=restricted)
         if self.config.competition.event_export_enabled:
@@ -4393,7 +4394,7 @@ class MainWindow:
         cv2.putText(frame, label, (25, 44), cv2.FONT_HERSHEY_SIMPLEX, .72, (255, 255, 255), 2, cv2.LINE_AA)
         cv2.putText(frame, datetime.now().strftime("%Y-%m-%d %H:%M:%S"), (25, 70), cv2.FONT_HERSHEY_SIMPLEX, .52, (190, 200, 215), 1, cv2.LINE_AA)
 
-    def open_attempt_export_dialog(self) -> None:
+    def open_attempt_export_dialog(self, *, tail: bool = False) -> None:
         """Choose recorded attempts and export them sequentially."""
         cs = self.config.general.language == "cs"
         text = lambda en, cz: cz if cs else en
@@ -4410,7 +4411,7 @@ class MainWindow:
             return
         dialog = tk.Toplevel(self.root)
         configure_popup(dialog, self.root)
-        dialog.title(text("Export attempts", "Export pokusů"))
+        dialog.title(text("Export recording ending", "Export konce záznamu") if tail else text("Export attempts", "Export pokusů"))
         dialog.geometry("640x510")
         dialog.transient(self.root)
         body = ttk.Frame(dialog, padding=16)
@@ -4435,15 +4436,16 @@ class MainWindow:
             if chosen:
                 folder.set(chosen)
         ttk.Button(row, text=text("Browse…", "Procházet…"), command=browse).pack(side="left", padx=(6, 0))
-        options = ttk.Frame(body); options.pack(fill="x", pady=(10, 0))
-        ttk.Label(options, text=text("Maximum minutes (0 = full recording)", "Maximum minut (0 = celý záznam)")).pack(side="left")
-        minutes = tk.StringVar(dialog, value="0")
-        ttk.Entry(options, textvariable=minutes, width=8).pack(side="left", padx=8)
+        minutes = tk.StringVar(dialog, value="30" if tail else "0")
+        if tail:
+            options = ttk.Frame(body); options.pack(fill="x", pady=(10, 0))
+            ttk.Label(options, text=text("Last minutes", "Posledních minut")).pack(side="left")
+            ttk.Entry(options, textvariable=minutes, width=8).pack(side="left", padx=8)
+            ttk.Label(body, text=text("Exports up to the available duration, ending at the last frame. The clip is re-encoded; the original is kept.",
+                                      "Exportuje dostupnou délku až do posledního snímku. Úsek se znovu zakóduje; originál zůstane zachován."),
+                      style="Muted.TLabel", wraplength=570).pack(anchor="w", pady=(5, 0))
         metadata = tk.BooleanVar(dialog, value=True)
         ttk.Checkbutton(body, text=text("Include metadata", "Přiložit metadata"), variable=metadata).pack(anchor="w", pady=(6, 0))
-        ttk.Label(body, text=text("A time limit re-encodes a clip around the frozen frame; the original is kept.",
-                                  "Časový limit znovu zakóduje úsek kolem zmrazeného snímku; originál zůstane zachován."),
-                  style="Muted.TLabel", wraplength=570).pack(anchor="w", pady=(5, 0))
         error = tk.StringVar(dialog, value="")
         ttk.Label(body, textvariable=error, wraplength=570).pack(anchor="w")
         footer = ttk.Frame(body); footer.pack(fill="x", pady=(8, 0))
@@ -4452,7 +4454,7 @@ class MainWindow:
             selected = [available[int(i)].attempt_id for i in box.curselection()]
             try:
                 value = float(minutes.get().replace(",", "."))
-                if not math.isfinite(value) or value < 0 or value > 10080:
+                if not math.isfinite(value) or value < 0 or value > 10080 or (tail and value <= 0):
                     raise ValueError()
                 if not selected or not folder.get().strip():
                     raise ValueError()

@@ -781,7 +781,7 @@ class AttemptManager:
 
     @staticmethod
     def _write_trimmed_export(source: Path, destination: Path, max_seconds: float, freeze_frame_index: int) -> dict:
-        """Re-encode a bounded clip around the frozen frame; leave source untouched."""
+        """Re-encode the ending of a recording; leave source untouched."""
         import math
         if not math.isfinite(max_seconds) or max_seconds <= 0:
             raise ValueError("Invalid clip duration")
@@ -795,7 +795,7 @@ class AttemptManager:
             if not cap.isOpened() or not math.isfinite(fps) or fps <= 0 or count <= 0 or width <= 0 or height <= 0:
                 raise ValueError("Cannot determine video dimensions or duration")
             length = min(count, max(1, int(max_seconds * fps)))
-            start = max(0, min(count - length, int(freeze_frame_index) - length // 2))
+            start = count - length
             cap.set(cv2.CAP_PROP_POS_FRAMES, start)
             writer = cv2.VideoWriter(str(destination), cv2.VideoWriter_fourcc(*"mp4v"), fps, (width, height))
             if not writer.isOpened():
@@ -806,7 +806,7 @@ class AttemptManager:
                     raise RuntimeError("Video ended before the requested clip was complete")
                 writer.write(frame)
             return {"start_frame": start, "frame_count": length, "fps": fps,
-                    "freeze_frame_index": max(0, min(length - 1, freeze_frame_index - start)),
+                    "freeze_frame_index": freeze_frame_index - start if start <= freeze_frame_index < start + length else None,
                     "reencoded": True}
         finally:
             cap.release()
