@@ -55,7 +55,7 @@ class AttemptManager:
         self._stop = Event()
         self._thread: Thread | None = None
         self._workers: dict[str, Thread] = {}
-        self._pending_exports: dict[int, tuple[Path, float | None, bool]] = {}
+        self._pending_exports: dict[int, tuple[Path, float | None, bool, tuple[float, float | None] | None]] = {}
         self._video_caps: dict[int, cv2.VideoCapture] = {}
         self._frame_cache: dict[int, OrderedDict[int, tuple[object, int]]] = {}
         self._video_next_index: dict[int, int] = {}
@@ -465,14 +465,14 @@ class AttemptManager:
         self.event_queue.put(("attempts_cleared", len(targets)))
         return len(targets)
 
-    def request_export(self, attempt_id: int, output_directory: Path, *, max_seconds: float | None = None, include_metadata: bool = True) -> bool:
+    def request_export(self, attempt_id: int, output_directory: Path, *, max_seconds: float | None = None, include_metadata: bool = True, time_range: tuple[float, float | None] | None = None) -> bool:
         output_directory.mkdir(parents=True, exist_ok=True)
         with self._lock:
             attempt = self._find_locked(attempt_id)
             if attempt is None:
                 return False
             if attempt.state in {AttemptState.COLLECTING, AttemptState.ENCODING}:
-                self._pending_exports[attempt_id] = (output_directory, max_seconds, include_metadata)
+                self._pending_exports[attempt_id] = (output_directory, max_seconds, include_metadata, time_range)
                 self.event_queue.put(("message", f"Attempt #{attempt_id:02d} will export after post-roll is complete."))
                 self.event_queue.put(("attempt_export_progress", (attempt_id, 0, None)))
                 return True
@@ -483,7 +483,7 @@ class AttemptManager:
             meta_source = attempt.temp_metadata_path
             source_size = source.stat().st_size
             created = time.strftime("%Y-%m-%d_%H-%M-%S", time.localtime(attempt.created_wall_time))
-            suffix = ".mp4" if max_seconds is not None and max_seconds > 0 else source.suffix
+            suffix = ".mp4" if time_range is not None or (max_seconds is not None and max_seconds > 0) else source.suffix
             destination = output_directory / f"attempt_{attempt_id:02d}_{created}{suffix}"
             if destination.exists() or destination.with_suffix(".json").exists():
                 from uuid import uuid4
@@ -492,7 +492,7 @@ class AttemptManager:
             meta_destination = destination.with_suffix(".json")
         name = f"attempt-export-{attempt_id}"
         self.event_queue.put(("attempt_export_progress", (attempt_id, 0, source_size)))
-        worker = Thread(target=self._copy_export, args=(attempt_id, source, destination, meta_source, meta_destination, max_seconds, include_metadata, freeze_frame_index), name=name, daemon=True)
+        worker = Thread(target=self._copy_export, args=(attempt_id, source, destination, meta_source, meta_destination, max_seconds, include_metadata, freeze_frame_index, time_range), name=name, daemon=True)
         with self._lock:
             self._workers[name] = worker
         worker.start()
@@ -697,7 +697,7 @@ class AttemptManager:
                 pending = self._pending_exports.pop(attempt_id, None)
             self.event_queue.put(("attempt_ready", attempt_id))
             if pending:
-                self.request_export(attempt_id, pending[0], max_seconds=pending[1], include_metadata=pending[2])
+                self.request_export(attempt_id, pending[0], max_seconds=pending[1], include_metadata=pending[2], time_range=pending[3])
         except Exception as exc:
             with self._lock:
                 attempt = self._find_locked(attempt_id)
@@ -715,7 +715,7 @@ class AttemptManager:
             with self._lock:
                 self._workers.pop(f"attempt-encode-{attempt_id}", None)
 
-    def _copy_export(self, attempt_id: int, source: Path, destination: Path, meta_source: Path | None, meta_destination: Path, max_seconds: float | None = None, include_metadata: bool = True, freeze_frame_index: int = 0) -> None:
+    def _copy_export(self, attempt_id: int, source: Path, destination: Path, meta_source: Path | None, meta_destination: Path, max_seconds: float | None = None, include_metadata: bool = True, freeze_frame_index: int = 0, time_range: tuple[float, float | None] | None = None) -> None:
         video_temp = destination.with_name(destination.stem + ".tmp" + destination.suffix)
         metadata_temp = meta_destination.with_suffix(meta_destination.suffix + ".tmp")
         installed_video = False
@@ -723,7 +723,9 @@ class AttemptManager:
         attempt: AttemptSession | None = None
         try:
             clip_info = None
-            if max_seconds is not None and max_seconds > 0:
+            if time_range is not None:
+                clip_info = self._write_trimmed_export(source, video_temp, None, freeze_frame_index, time_range)
+            elif max_seconds is not None and max_seconds > 0:
                 clip_info = self._write_trimmed_export(source, video_temp, max_seconds, freeze_frame_index)
             else:
                 total_bytes = source.stat().st_size
@@ -780,10 +782,10 @@ class AttemptManager:
                 self._workers.pop(f"attempt-export-{attempt_id}", None)
 
     @staticmethod
-    def _write_trimmed_export(source: Path, destination: Path, max_seconds: float, freeze_frame_index: int) -> dict:
+    def _write_trimmed_export(source: Path, destination: Path, max_seconds: float | None, freeze_frame_index: int, time_range: tuple[float, float | None] | None = None) -> dict:
         """Re-encode the ending of a recording; leave source untouched."""
         import math
-        if not math.isfinite(max_seconds) or max_seconds <= 0:
+        if time_range is None and (max_seconds is None or not math.isfinite(max_seconds) or max_seconds <= 0):
             raise ValueError("Invalid clip duration")
         cap = cv2.VideoCapture(str(source))
         writer = None
@@ -794,8 +796,19 @@ class AttemptManager:
             height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
             if not cap.isOpened() or not math.isfinite(fps) or fps <= 0 or count <= 0 or width <= 0 or height <= 0:
                 raise ValueError("Cannot determine video dimensions or duration")
-            length = min(count, max(1, int(max_seconds * fps)))
-            start = count - length
+            if time_range is not None:
+                import math
+                begin, end = time_range
+                if not math.isfinite(begin) or begin < 0 or (end is not None and (not math.isfinite(end) or end <= begin)):
+                    raise ValueError("Invalid time range")
+                start = math.ceil(begin * fps)
+                stop = min(count, math.ceil(end * fps)) if end is not None else count
+                if start >= stop:
+                    raise ValueError("Time range contains no frames")
+                length = stop - start
+            else:
+                length = min(count, max(1, int(max_seconds * fps)))
+                start = count - length
             cap.set(cv2.CAP_PROP_POS_FRAMES, start)
             writer = cv2.VideoWriter(str(destination), cv2.VideoWriter_fourcc(*"mp4v"), fps, (width, height))
             if not writer.isOpened():

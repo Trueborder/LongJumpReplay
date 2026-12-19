@@ -1,5 +1,9 @@
 # LongJumpReplay changelog
 
+## 6.2.17 - 2026-12-19
+
+- Adds export of a recording between chosen start and end times.
+
 ## 6.2.16 - 2026-12-19
 
 - Separates full attempt export from exporting the last selected minutes of a recording.
