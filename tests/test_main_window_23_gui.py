@@ -4,10 +4,11 @@ import tkinter as tk
 from types import SimpleNamespace
 
 from src.config import AppConfig, save_config
-from src.automatic_takeoff import AdvisoryStatus, AutomaticAdvisory
+from src.automatic_takeoff import AdvisoryStatus, AutomaticAdvisory, TakeoffEvent
 from src.main_window import MainWindow
 from src.models import AttemptDecision, AttemptState
 from src.playback import PlaybackMode
+from src.top_view_projection import ProjectionCalibration
 
 
 def _config(tmp_path) -> tuple[AppConfig, object]:
@@ -126,6 +127,55 @@ def test_freeze_opens_recent_automatic_pin_and_late_advice_cannot_reopen_replay(
     root.after(6000, lambda: root.destroy() if root.winfo_exists() else None)
     root.mainloop()
     assert result == {"opened": True, "attempts": 1, "mode": PlaybackMode.LIVE, "advisory": "foul"}
+
+
+def test_detection_during_review_retains_independent_pin(tmp_path, monkeypatch):
+    config, path = _config(tmp_path)
+    config.general.onboarding_completed = True
+    root = tk.Tk()
+    app = MainWindow(root, config, path)
+    app._startup_calibration_opened = True
+    result = {}
+
+    def freeze():
+        if len(app.buffer) < 10:
+            root.after(100, freeze)
+            return
+        app.toggle_freeze()
+        root.after(450, detect)
+
+    def detect():
+        active_id = app.playback.attempt_id
+        index = app.playback.attempt_frame_index
+        athlete = app.competition.current_competitor()
+        app.config.takeoff_assist.enabled = True
+        app.config.takeoff_assist.automatic_monitor_enabled = True
+        app._takeoff_assist_entitled = True
+        app._automatic_calibration_suspect = False
+        app._automatic_events_after_ns = 0
+        calibration = ProjectionCalibration(((.2, .2), (.8, .2), (.8, .8), (.2, .8)), ((.5, .2), (.5, .8)))
+        monkeypatch.setattr(app, "_stored_top_view_calibration", lambda *_: calibration)
+        monkeypatch.setattr(app, "_start_automatic_takeoff_analysis", lambda *_: None)
+        app._handle_automatic_takeoff_event(TakeoffEvent(app.buffer.newest().timestamp_ns, .95))
+        pending = app.attempts.get_attempt(app._latest_automatic_pin_id)
+        if pending is None:
+            result["pending_missing"] = True
+            app.close()
+            return
+        app._handle_automatic_takeoff_result(pending.attempt_id,
+            AutomaticAdvisory(AdvisoryStatus.FOUL, .99, 0, None, None, "test", 0.0))
+        result.update(active_unchanged=(app.playback.attempt_id, app.playback.attempt_frame_index) == (active_id, index),
+                      athlete_unchanged=app.competition.current_competitor() == athlete,
+                      pending_unassigned=pending.competitor_number == 0,
+                      pending_verdict=app.adjudication.get_for_attempt(pending).verdict,
+                      pending_retained=pending.retain_until_deleted)
+        app.close()
+
+    root.after(650, freeze)
+    root.after(6000, app.close)
+    root.mainloop()
+    assert result == {"active_unchanged": True, "athlete_unchanged": True,
+                      "pending_unassigned": True, "pending_verdict": "Not decided", "pending_retained": True}
 
 
 def test_freeze_keeps_current_cell_and_live_advances_board(tmp_path):

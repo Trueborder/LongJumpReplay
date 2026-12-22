@@ -64,6 +64,27 @@ def test_observation_evidence_is_committed_together_and_auto_verdict_rejected(tm
     assert AdjudicationSessionStore(tmp_path / "session").get(record.record_id).verdict == "Valid"
 
 
+def test_association_preserves_observation_and_rejects_duplicate_target(tmp_path):
+    directory = tmp_path / "session"
+    store = AdjudicationSessionStore(directory)
+    unassigned = _attempt()
+    unassigned.competitor_group = ""
+    unassigned.competitor_number = unassigned.competitor_attempt_number = 0
+    record = store.ensure_attempt(unassigned)
+    store.record_verdict(record.record_id, "Foul", frame_index=3, frame_timestamp_ns=100)
+    target = AthleteContext("athlete-1", group="Boys", competitor_number=1)
+    store.associate_attempt(record.record_id, target, 1, "qualification")
+    other = store.ensure_attempt(_attempt(8))
+    with pytest.raises(ValueError, match="already has a record"):
+        store.associate_attempt(other.record_id, target, 1, "qualification")
+    store.close()
+    recovered = AdjudicationSessionStore(directory).get(record.record_id)
+    assert recovered.athlete == target
+    assert recovered.verdict == "Foul" and recovered.selected_frame_timestamp_ns == 100
+    assert recovered.media_attempt_id == unassigned.attempt_id
+    assert recovered.association_history[-1]["athlete"]["competitor_number"] == 0
+
+
 def test_verdict_and_measurement_survive_without_temporary_media(tmp_path):
     store = AdjudicationSessionStore(tmp_path / "session")
     attempt = _attempt()
