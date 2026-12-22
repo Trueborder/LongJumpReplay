@@ -477,6 +477,27 @@
   Theme controls, dark/system preference resolution, theme cookies, and dark
   palette branches were removed; old stored theme preferences are discarded.
 
+## LongJumpReplay referee-first review (6.3.0)
+
+- New installations use the independent replay workspace. Existing display and
+  competition preferences migrate without replacing user recordings or camera
+  settings. The View menu can open history and switch competition management.
+- The playback controller owns the active pinned clip and frame. Automatic
+  detection can produce retained, unassigned recordings and advisory results.
+  Only an explicit operator action selects a review or records a verdict. A
+  historical selection has no authority to advance the current competition.
+- Capture-time guide, projection and source information is stored with each
+  attempt. Exact displayed frame identity is checked before a video verdict.
+  Evidence files are flushed and hashed before the verdict journal event;
+  corrections preserve prior frame identity, evidence hashes and association.
+- Competition association is an independent, explicitly confirmed update.
+  Generic CSV/JSON exchange and the published split-name start-list XLSX are
+  supported. AK2-specific result import into AK2 requires licensed validation.
+- The optional 4K/120 check reports delivered resolution and capture/retention
+  rates. Existing indexed packet retention and legacy readers are preserved.
+  The prior physical 4K capture test demonstrated insufficient retention and
+  a successful new hardware qualification is required for designated events.
+
 ## LongJumpReplay 4.0 recording and timeline release (2026-09-06)
 
 - Version 4.0.0 adds explicit Record/Stop capture mode, ShuttleXpress capture

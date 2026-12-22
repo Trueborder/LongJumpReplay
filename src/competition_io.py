@@ -166,6 +166,16 @@ class XlsxImportAdapter(CompetitionImportAdapter):
                 if not headers:
                     continue
                 rows = [dict(zip((str(value or "") for value in headers), row, strict=False)) for row in values if any(value not in (None, "") for value in row)]
+                # Federation's published AK2 start-list sample has split names.
+                # Track is not a verified horizontal-jump attempt/order ID;
+                # retain workbook row order for the operator's staged preview.
+                if {"Track", "Bib", "LastName", "FirstName", "Club"}.issubset(set(headers)):
+                    rows = [
+                        {"name": " ".join(str(row.get(key) or "").strip() for key in ("FirstName", "LastName")).strip(),
+                         "bib": row.get("Bib"), "club": row.get("Club")}
+                        for row in rows
+                    ]
+                    headers = ("name", "bib", "club")
                 if "name" in _canonical_headers(headers) and len(rows) > len(best_rows):
                     best_rows, best_title = rows, sheet.title
         finally:
@@ -195,6 +205,8 @@ def _export_row(record: AdjudicationRecord) -> dict[str, Any]:
         "attempt": record.attempt_number,
         "phase": record.competition_phase,
         "verdict": record.verdict,
+        "verdict_scope": record.verdict_scope,
+        "verdict_source": record.verdict_source,
         "distance_cm": str(record.distance_cm) if record.distance_cm is not None else "",
         "distance_source": record.distance_source,
         "wind_mps": f"{record.wind_tenths / 10:+.1f}" if record.wind_tenths is not None else "",
@@ -223,7 +235,17 @@ class CsvExportAdapter(CompetitionExportAdapter):
 
 class JsonExportAdapter(CompetitionExportAdapter):
     def export(self, records: Iterable[AdjudicationRecord], destination: Path) -> ExportReport:
-        rows = [_export_row(record) for record in records]
+        rows = [dict(_export_row(record), record_id=record.record_id,
+                     media_attempt_id=record.media_attempt_id,
+                     selected_frame_index=record.selected_frame_index,
+                     selected_frame_timestamp_ns=record.selected_frame_timestamp_ns,
+                     camera_source=record.camera_source,
+                     media_available=record.media_available,
+                     quality_warning=record.quality_warning,
+                     board_reference=asdict(record.board_reference),
+                     evidence_hashes=record.evidence.hashes,
+                     decision_history=record.decision_history,
+                     association_history=record.association_history) for record in records]
         destination.parent.mkdir(parents=True, exist_ok=True)
         temporary = destination.with_suffix(destination.suffix + ".tmp")
         temporary.write_text(json.dumps({"schema_version": 1, "records": rows}, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")

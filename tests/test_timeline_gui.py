@@ -157,5 +157,9 @@ def test_detail_drag_moves_the_ruler_and_does_not_scrub_live():
         timeline._on_release(drag)
         root.update_idletasks()
         assert len(sought) == 2
+        timeline._on_press(press)
+        timeline._on_release(press)
+        root.update_idletasks()
+        assert len(sought) == 3
     finally:
         root.destroy()

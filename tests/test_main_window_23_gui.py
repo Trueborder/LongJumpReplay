@@ -63,6 +63,38 @@ def test_not_decided_attempt_does_not_block_next_freeze(tmp_path):
     assert result["current_attempt"] == result["attempts"][1].attempt_id
 
 
+def test_pin_without_roster_and_evidence_failure_keeps_review(tmp_path, monkeypatch):
+    config, path = _config(tmp_path)
+    root = tk.Tk()
+    app = MainWindow(root, config, path)
+    monkeypatch.setattr(app.competition, "assignment_for_current", lambda _attempts: None)
+    original = app._save_evidence
+    observations = []
+
+    def run():
+        if app.buffer.newest() is None:
+            root.after(40, run)
+            return
+        app.toggle_freeze()
+        attempt = app.attempts.get_attempt(app.playback.attempt_id)
+        observations.append((attempt.competitor_number, attempt.retain_until_deleted))
+        def fail(*_args):
+            raise OSError("test storage failure")
+        monkeypatch.setattr(app, "_save_evidence", fail)
+        observations.append((app.mark_decision(AttemptDecision.FOUL), app.playback.mode,
+                             app.adjudication.get_for_attempt(attempt).verdict))
+        monkeypatch.setattr(app, "_save_evidence", original)
+        app._paint_frozen_replay(synchronous=True)
+        observations.append((app.mark_decision(AttemptDecision.REVIEW), app.playback.mode))
+        app.close()
+
+    root.after(450, run)
+    root.after(7000, app.close)
+    root.mainloop()
+    assert observations == [(0, True), (False, PlaybackMode.ATTEMPT, "Not decided"),
+                            (True, PlaybackMode.ATTEMPT)]
+
+
 def test_freeze_opens_recent_automatic_pin_and_late_advice_cannot_reopen_replay(tmp_path):
     config, path = _config(tmp_path)
     config.takeoff_assist.automatic_post_action = "smart"
@@ -221,7 +253,8 @@ def test_judge_only_mode_hides_competition_board(tmp_path):
         assert not hasattr(app, "prev_athlete_button")
         assert not app.board_navigation.winfo_manager()
         assert app.side_notebook.tab(app.board_tab, "state") == "hidden"
-        assert not app.decision_frame.winfo_manager()
+        assert app.decision_frame.winfo_manager()
+        assert app.valid_button.instate(["disabled"])
     finally:
         app.close(); root.mainloop()
 

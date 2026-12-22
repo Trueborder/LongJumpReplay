@@ -127,6 +127,8 @@ class AttemptSession:
     retain_until_deleted: bool = False
     selected: bool = False
     adjudication_record_id: str = ""
+    capture_reference: dict = field(default_factory=dict)
+    capture_source: str = ""
     automatic_advisory: str = ""
     automatic_advisory_confidence: float = 0.0
     automatic_advisory_frame_index: int | None = None

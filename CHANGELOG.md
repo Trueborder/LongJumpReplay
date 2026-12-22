@@ -1,5 +1,14 @@
 # LongJumpReplay changelog
 
+## 6.3.0 - 2026-12-22
+
+- Opens a referee-first replay workspace on new installations, with optional competition management, accessible capture history and direct frame and zoom controls.
+- Keeps manual and automatic pins independent from the current athlete. Automatic take-off detection provides advice for human review.
+- Checks exact displayed frame identity before accepting a video verdict, keeps REVIEW pinned, and preserves earlier evidence and corrections.
+- Retains capture-time guide and projection geometry, supports recent-time pinning from the live timeline, and warns when footage has expired.
+- Imports the published AK2 split-name XLSX start-list format and provides independent CSV/JSON exchange.
+- Adds optional delivered 4K/120 readiness monitoring without changing evidence quality.
+
 ## 6.2.18 - 2026-12-19
 
 - Preserves eligible retained JPEG frames directly in indexed MJPEG recordings, with older recordings still readable.

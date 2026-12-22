@@ -479,7 +479,7 @@ class ThemeManager:
 
         roles = {
             "secondary": dict(normal=p["button_bg"], hover=p["button_hover"], pressed=p["button_pressed"], border=p["button_border"], hover_border=p["button_border_hover"], foreground=p["text"], padding=standard_padding, font=regular_font, selected=p["selection"]),
-            "primary": dict(normal=p["accent"], hover=p["accent_hover"], pressed=p["primary_pressed"], border=p["accent"], hover_border=p["accent_hover"], foreground="#ffffff", padding=standard_padding, font=strong_font, selected=p["primary_pressed"]),
+            "primary": dict(normal=p["accent"], hover=p["accent_hover"], pressed=p["primary_pressed"], border=p["accent"], hover_border=p["accent_hover"], foreground=p["verdict_ink"], padding=standard_padding, font=strong_font, selected=p["primary_pressed"]),
             "success": dict(normal=p["live"], hover=p["success_hover"], pressed=p["success_pressed"], border=p["live"], hover_border=p["success_hover"], foreground="#ffffff", padding=standard_padding, font=strong_font, selected=p["success_pressed"]),
             "danger": dict(normal=p["foul_soft"], hover=p["danger"], pressed=p["danger_pressed"], border=p["danger"], hover_border=p["danger_hover"], foreground=p["text"], padding=standard_padding, font=strong_font, selected=p["danger_pressed"]),
             "warning": dict(normal=p["warning"], hover=p["warning_hover"], pressed=p["warning_pressed"], border=p["warning"], hover_border=p["warning_hover"], foreground="#111820", padding=standard_padding, font=strong_font, selected=p["warning_pressed"]),
@@ -525,6 +525,8 @@ class ThemeManager:
         }
         for style_name, role in assignments.items():
             self._configure_button(style, style_name, **roles[role])
+        for style_name, role in (("Referee.TButton", "toolbar"), ("RefereePrimary.TButton", "primary")):
+            self._configure_button(style, style_name, **{**roles[role], "padding": (8, "15p")})
 
     @staticmethod
     def _round_native_window(window_id: int) -> None:

@@ -45,6 +45,8 @@ ACTION_LABELS = {
     "toggle_live_preview": ("Show / hide live preview", "Zobrazit / skrýt živý náhled"),
     "toggle_fullscreen": ("Toggle fullscreen", "Celá obrazovka"),
     "reset_view": ("Reset video zoom", "Obnovit zoom videa"),
+    "zoom_in": ("Zoom in", "Přiblížit"),
+    "zoom_out": ("Zoom out", "Oddálit"),
     "toggle_guide": ("Show / hide board guide", "Zobrazit / skrýt čáru"),
     "toggle_comparison": ("Toggle three-frame comparison", "Přepnout porovnání snímků"),
     "start_competition_wizard": ("Start Competition Wizard", "Spustit průvodce soutěží"),
@@ -991,6 +993,11 @@ class SettingsDialog(tk.Toplevel):
         self.camera_fps_entry = self._row(f, r, "Requested camera FPS", "Požadované FPS kamery", vals["fps"],
                                          desc_en="Video files use their own frame rate and dimensions.",
                                          desc_cs="Video soubory používají vlastní snímkovou frekvenci a rozměry.", impact="very_high")
+        self._vars["require_4k_120"] = tk.BooleanVar(value=c.require_4k_120)
+        self._row(f, r + 1, "Monitor 4K/120 competition requirement", "Sledovat požadavek soutěže 4K/120",
+                  self._vars["require_4k_120"], "check", impact="low",
+                  desc_en="Warns if delivered resolution or retained frame cadence is inadequate. Verify the applicable competition rules.",
+                  desc_cs="Upozorní na nedostatečné rozlišení nebo frekvenci uložených snímků. Ověřte pravidla konkrétní soutěže.")
         vals["source"].trace_add("write", self._sync_camera_source_fields)
         self._sync_camera_source_fields()
 
@@ -1358,22 +1365,12 @@ class SettingsDialog(tk.Toplevel):
                  self._txt("Auto Detect", "Auto Detect"))
         selected = modes[0] if not a.enabled else modes[2] if a.automatic_monitor_enabled else modes[1]
         mode = tk.StringVar(value=selected)
-        sound = tk.BooleanVar(value=a.automatic_foul_sound)
-        self._vars.update(detection_mode=mode, automatic_sound=sound, assist_width=tk.IntVar(value=a.downscale_width))
+        self._vars.update(detection_mode=mode, assist_width=tk.IntVar(value=a.downscale_width))
         self._row(
             f, r, "Detection mode", "Režim detekce", mode, "combo", modes, impact="high",
-            desc_en="Manual Freeze seeks to take-off. Auto Detect needs board calibration and freezes every detected attempt.",
-            desc_cs="Ruční zmrazení vyhledá odraz. Auto Detect vyžaduje kalibraci prkna a zmrazí každý zachycený pokus.",
+            desc_en="Manual Freeze suggests a take-off frame. Auto Detect retains detected footage for human review and requires board calibration.",
+            desc_cs="Ruční zmrazení nabídne snímek odrazu. Automatická detekce vyžaduje kalibraci a uchová záznam pro posouzení rozhodčím.",
         )
-        self._row(f, r + 1, "Sound on likely Foul", "Zvuk při pravděpodobném přešlapu",
-                  sound, "check", desc_en="Plays a sound when Auto Detect flags a foul.",
-                  desc_cs="Přehraje zvuk, když Auto Detect označí pravděpodobný přešlap.", impact="low")
-        auto_verdicts = tk.BooleanVar(value=a.automatic_verdicts)
-        self._vars["automatic_verdicts"] = auto_verdicts
-        self._row(f, r + 2, "Record automatic verdicts", "Zapisovat automatické verdikty",
-                  auto_verdicts, "check", impact="low",
-                  desc_en="With Auto Detect and judging enabled, records clear Valid or Foul results. Uncertain jumps stay open for review.",
-                  desc_cs="Se zapnutým Auto Detect a rozhodováním zapisuje jednoznačný platný pokus nebo přešlap. Nejisté pokusy zůstanou ke kontrole.")
         grayscale = tk.BooleanVar(value=self.working.top_view_projection.grayscale_when_live)
         self._vars["projection_grayscale_live"] = grayscale
         self._row(f, r + 3, "Fade previous projection to grayscale", "Předchozí projekci ztlumit do odstínů šedi",
@@ -1427,7 +1424,7 @@ class SettingsDialog(tk.Toplevel):
             self._mark_dirty()
 
     def _build_shuttle(self, f: ttk.Frame) -> None:
-        r = self._title(f, "Contour ShuttleXpress", "Contour ShuttleXpress", "Jog steps frames; the spring-loaded outer ring selects recordings. Buttons are configurable.", "Jog posouvá po snímcích; vnější pružinový prstenec vybírá záznamy. Tlačítka jsou nastavitelná.")
+        r = self._title(f, "Contour ShuttleXpress", "Contour ShuttleXpress", "Jog steps frames; the outer ring scrubs the current recording. Buttons are configurable.", "Jog posouvá po snímcích; vnější prstenec posouvá aktuální záznam. Tlačítka jsou nastavitelná.")
         self._vars["shuttle_enabled"] = tk.BooleanVar(value=self.working.shuttle.enabled)
         self._vars["direct_hid"] = tk.BooleanVar(value=self.working.shuttle.direct_hid)
         self._row(f, r, "Enable ShuttleXpress", "Zapnout ShuttleXpress", self._vars["shuttle_enabled"], "check", impact="low"); r += 1
@@ -1537,6 +1534,7 @@ class SettingsDialog(tk.Toplevel):
         cam.source_type = str(value("source", cam.source_type)); cam.device_index = int(value("device", cam.device_index))
         cam.file_path = str(value("file_path", cam.file_path)).strip()
         cam.width = int(value("width", cam.width)); cam.height = int(value("height", cam.height)); cam.fps = float(value("fps", cam.fps))
+        cam.require_4k_120 = bool(value("require_4k_120", cam.require_4k_120))
         cam.backend = str(value("backend", cam.backend)); cam.fourcc = str(value("fourcc", cam.fourcc)); cam.reconnect_seconds = float(value("reconnect", cam.reconnect_seconds))
         d.guide_enabled = bool(value("guide_enabled", d.guide_enabled)); d.guide_width_px = int(value("guide_width", d.guide_width_px))
         d.board_roi_enabled = bool(value("roi_enabled", d.board_roi_enabled)); d.board_roi_visible = bool(value("roi_visible", d.board_roi_visible))
@@ -1577,8 +1575,8 @@ class SettingsDialog(tk.Toplevel):
             ta.enabled = mode != self._txt("Off", "Vypnuto")
             ta.automatic_monitor_enabled = mode == self._txt("Auto Detect", "Auto Detect")
         ta.downscale_width = int(value("assist_width", ta.downscale_width))
-        ta.automatic_foul_sound = bool(value("automatic_sound", ta.automatic_foul_sound))
-        ta.automatic_verdicts = bool(value("automatic_verdicts", ta.automatic_verdicts))
+        ta.automatic_foul_sound = False
+        ta.automatic_verdicts = False
         w.top_view_projection.grayscale_when_live = bool(value("projection_grayscale_live", w.top_view_projection.grayscale_when_live))
         w.hotkeys.enabled = bool(value("hotkeys_enabled", w.hotkeys.enabled)); w.shuttle.enabled = bool(value("shuttle_enabled", w.shuttle.enabled)); w.shuttle.direct_hid = bool(value("direct_hid", w.shuttle.direct_hid))
         if self.shuttle_vars:

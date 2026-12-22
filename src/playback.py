@@ -38,17 +38,24 @@ class PlaybackController:
         competitor_attempt_number: int = 0,
         quality_warning: str = "",
         competition_phase: str = "qualification",
+        retain_until_deleted: bool = False,
+        capture_reference: dict | None = None,
+        capture_source: str = "",
+        freeze_timestamp_ns: int | None = None,
     ) -> int | None:
         newest = self.ring_buffer.newest()
         if newest is None:
             return None
         attempt = self.attempts.create_attempt(
-            newest.timestamp_ns,
+            newest.timestamp_ns if freeze_timestamp_ns is None else freeze_timestamp_ns,
             competitor_group=competitor_group,
             competitor_number=competitor_number,
             competitor_attempt_number=competitor_attempt_number,
             quality_warning=quality_warning,
             competition_phase=competition_phase,
+            retain_until_deleted=retain_until_deleted,
+            capture_reference=capture_reference,
+            capture_source=capture_source,
         )
         if attempt is None:
             return None

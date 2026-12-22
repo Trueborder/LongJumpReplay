@@ -116,7 +116,8 @@ def test_projection_tab_follows_two_attempts_and_defers_the_displayed_frame(tmp_
                 )
                 observed["one_control_row"] = app.freeze_button.winfo_rooty() == app.review_button.winfo_rooty()
                 app.review_button.invoke()
-                observed["duplicate_blocked"] = not app.mark_decision(AttemptDecision.FOUL)
+                observed["review_pinned"] = app.playback.mode is PlaybackMode.ATTEMPT
+                app.return_live()
                 state = "second_freeze"
         elif state == "second_freeze" and app.playback.mode is PlaybackMode.LIVE:
             allow_projection.clear()
@@ -172,7 +173,7 @@ def test_projection_tab_follows_two_attempts_and_defers_the_displayed_frame(tmp_
     root.mainloop()
     assert state == "recordings", (observed.get("timeout"), observed.keys())
     assert "Possible foul" in observed["advisory"] and "Detection score 90%" in observed["advisory"]
-    assert observed["neutral_video_borders"] and observed["duplicate_blocked"]
+    assert observed["neutral_video_borders"] and observed["review_pinned"]
     assert observed["review_name"] == "Athlete #1"
     assert observed["first"] is AttemptDecision.REVIEW
     assert observed["second"] is AttemptDecision.VALID
@@ -191,7 +192,7 @@ def test_projection_tab_follows_two_attempts_and_defers_the_displayed_frame(tmp_
     assert min(observed["motion_frames"]) < observed["frame"] < max(observed["motion_frames"])
 
 
-def test_auto_verdicts_freeze_without_advancing_until_live_and_allow_correction(tmp_path, monkeypatch):
+def test_auto_advisory_never_records_verdict_or_switches_active_review(tmp_path, monkeypatch):
     root, app = _window(tmp_path)
     app.config.takeoff_assist.enabled = True
     app.config.takeoff_assist.automatic_monitor_enabled = True
@@ -226,7 +227,8 @@ def test_auto_verdicts_freeze_without_advancing_until_live_and_allow_correction(
         record = app.adjudication.get_for_attempt(first)
         observed["auto"] = (record.verdict_source, record.verdict, record.selected_frame_index, record.selected_frame_timestamp_ns)
         observed["exact"] = (index, app.attempts.get_frame(first.attempt_id, index).timestamp_ns)
-        observed["first_frozen"] = app.playback.mode is PlaybackMode.ATTEMPT
+        observed["first_live"] = app.playback.mode is PlaybackMode.LIVE
+        app.toggle_freeze()
         observed["before_release"] = app.competition.current_competitor()
         app.return_live()
         observed["next"] = app.competition.current_competitor()
@@ -241,27 +243,29 @@ def test_auto_verdicts_freeze_without_advancing_until_live_and_allow_correction(
 
     def run_frozen():
         previous_id = app.playback.attempt_id
+        previous_frame = app.playback.attempt_frame_index
         detected = detect()
         index = advise(detected, AdvisoryStatus.FOUL)
-        observed["switched"] = previous_id != detected.attempt_id and app.playback.attempt_id == detected.attempt_id
-        observed["selected_frame"] = app.playback.attempt_frame_index == index
+        observed["preserved"] = previous_id != detected.attempt_id and app.playback.attempt_id == previous_id
+        observed["selected_frame"] = app.playback.attempt_frame_index == previous_frame
         observed["older"] = app.attempts.get_attempt(previous_id).decision
         observed["frozen"] = app.attempts.get_attempt(detected.attempt_id).decision
         observed["assigned"] = detected.competitor_number
-        app.valid_button.invoke()
-        observed["manual"] = (app.playback.mode, app.attempts.get_attempt(detected.attempt_id).decision)
+        app._paint_frozen_replay(synchronous=True)
+        app.mark_decision(AttemptDecision.VALID)
+        observed["manual"] = (app.playback.mode, app.attempts.get_attempt(previous_id).decision)
         app.close()
 
     root.after(350, run_live)
     root.after(8000, app.close)
     root.mainloop()
-    assert observed["auto"] == ("auto_detect", AttemptDecision.VALID.value, *observed["exact"])
-    assert observed["first_frozen"] and observed["before_release"] == 1 and observed["next"] == 2
+    assert observed["auto"] == ("", AttemptDecision.NOT_DECIDED.value, None, 0)
+    assert observed["first_live"] and observed["before_release"] == 1 and observed["next"] == 1
     assert observed["timer_started"] == (AthleteTimerState.RUNNING, 47)
-    assert observed["same_jump"] and observed["switched"] and observed["selected_frame"]
+    assert observed["same_jump"] and observed["preserved"] and observed["selected_frame"]
     assert observed["older"] is AttemptDecision.NOT_DECIDED
-    assert observed["frozen"] is AttemptDecision.FOUL
-    assert observed["assigned"] == 3
+    assert observed["frozen"] is AttemptDecision.NOT_DECIDED
+    assert observed["assigned"] == 0
     assert observed["manual"] == (PlaybackMode.LIVE, AttemptDecision.VALID)
 
 @pytest.mark.parametrize(("automatic", "judging", "status", "clear_evidence"), [
@@ -270,7 +274,7 @@ def test_auto_verdicts_freeze_without_advancing_until_live_and_allow_correction(
     (True, True, AdvisoryStatus.REVIEW, False),
     (True, True, AdvisoryStatus.FOUL, False),
 ])
-def test_auto_detect_freezes_even_without_an_official_verdict(tmp_path, automatic, judging, status, clear_evidence):
+def test_auto_detect_advisory_keeps_live_and_never_records_verdict(tmp_path, automatic, judging, status, clear_evidence):
     root, app = _window(tmp_path)
     app.config.takeoff_assist.automatic_verdicts = automatic
     app.config.competition.decision_controls_enabled = judging
@@ -298,7 +302,7 @@ def test_auto_detect_freezes_even_without_an_official_verdict(tmp_path, automati
     root.after(6000, app.close)
     root.mainloop()
     assert results == [
-        (PlaybackMode.ATTEMPT, AttemptDecision.NOT_DECIDED, status.value),
+        (PlaybackMode.LIVE, AttemptDecision.NOT_DECIDED, status.value),
         (PlaybackMode.LIVE, AthleteTimerState.READY),
     ]
 
@@ -370,7 +374,6 @@ def test_projection_navigation_interrupts_slomo_and_judges_the_shared_cursor(tmp
             observed["grayscale"] = channels[0] == channels[1] == channels[2]
             assert app.next_frame_button.instate(["!disabled"])
             app.prev_frame_button.invoke()
-            app.seek_timeline(observed["expected"][1])
             state = "live_step"
         elif state == "live_step" and cached and cached[0] == app._projection_requested:
             if cached[1].frame_index == observed["seek_index"] - 1:

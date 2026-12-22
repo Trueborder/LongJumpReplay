@@ -61,6 +61,19 @@ def test_xlsx_import_chooses_sheet_with_named_roster(tmp_path):
     assert draft.athletes[0].name == "Eva Svoboda"
 
 
+def test_ak2_split_name_start_list_is_staged_without_assuming_track_order(tmp_path):
+    from openpyxl import Workbook
+    workbook = Workbook()
+    workbook.active.append(["Track", "Bib", "LastName", "FirstName", "Club"])
+    workbook.active.append([8, 201, "Novak", "Jan", "AC"])
+    workbook.active.append([2, 202, "Svoboda", "Eva", "TJ"])
+    source = tmp_path / "ak2.xlsx"
+    workbook.save(source)
+    draft = XlsxImportAdapter().parse(source)
+    assert draft.valid
+    assert [(a.name, a.start_order) for a in draft.athletes] == [("Jan Novak", 1), ("Eva Svoboda", 2)]
+
+
 def test_generic_csv_export_contains_verdict_measurement_and_identity(tmp_path):
     destination = tmp_path / "decisions.csv"
     record = AdjudicationRecord(

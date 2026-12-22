@@ -400,8 +400,13 @@ class VideoCanvas(tk.Canvas):
         self.zoom = new
         self.request_render()
 
+    def zoom_center(self, factor: float) -> None:
+        self._zoom_at(self.winfo_width() // 2, self.winfo_height() // 2, factor)
+
     def _on_wheel(self, event) -> str:
         if event.state & 0x0004:
+            if not self.calibration_mode:
+                return "break"
             self.guide_angle_deg = max(-89.9, min(89.9, self.guide_angle_deg + (0.5 if event.delta > 0 else -0.5)))
             self._notify_calibration(); self.request_render()
             return "break"
@@ -410,6 +415,8 @@ class VideoCanvas(tk.Canvas):
 
     def _on_linux_wheel(self, event, direction: int) -> str:
         if event.state & 0x0004:
+            if not self.calibration_mode:
+                return "break"
             self.guide_angle_deg = max(-89.9, min(89.9, self.guide_angle_deg + (0.5 if direction > 0 else -0.5)))
             self._notify_calibration(); self.request_render(); return "break"
         self._zoom_at(event.x, event.y, 1.15 if direction > 0 else 1 / 1.15)
@@ -479,6 +486,8 @@ class VideoCanvas(tk.Canvas):
         self._drag_mode = ""
 
     def _on_set_guide(self, event) -> str:
+        if not self.calibration_mode:
+            return "break"
         self.guide_x_ratio, self.guide_y_ratio = self._canvas_to_ratio(event.x, event.y)
         self.guide_enabled = True
         self._notify_calibration()

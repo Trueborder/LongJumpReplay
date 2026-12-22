@@ -34,6 +34,8 @@ DEFAULT_HOTKEYS = {
     "toggle_live_preview": "l",
     "toggle_fullscreen": "F11",
     "reset_view": "r",
+    "zoom_in": "plus",
+    "zoom_out": "minus",
     "toggle_guide": "g",
     "toggle_comparison": "c",
     "start_competition_wizard": "Control-n",
@@ -86,6 +88,7 @@ class CameraConfig:
     buffer_size: int = 1
     loop_file: bool = True
     reconnect_seconds: float = 2.0
+    require_4k_120: bool = False
 
 
 @dataclass(slots=True)
@@ -296,7 +299,7 @@ class TakeoffAssistConfig:
     automatic_monitor_enabled: bool = False
     automatic_verdicts: bool = False
     automatic_post_action: str = "smart"
-    automatic_foul_sound: bool = True
+    automatic_foul_sound: bool = False
     automatic_analysis_timeout_seconds: float = 5.0
     automatic_cooldown_seconds: float = 1.5
     automatic_collect_samples: bool = False
@@ -348,7 +351,7 @@ class ShuttleConfig:
     product_ids: list[int] = field(default_factory=lambda: [0x0020, 0x0010, 0x0030])
     poll_timeout_ms: int = 100
     jog_action: str = "step_frame"
-    shuttle_action: str = "select_attempt"
+    shuttle_action: str = "scrub_frame"
     shuttle_debounce_ms: int = 250
     button_map: dict[str, int] = field(
         default_factory=lambda: {
@@ -645,6 +648,9 @@ def config_from_dict(data: dict[str, Any]) -> AppConfig:
         min(config.timeline.max_detail_seconds, float(config.timeline.detail_window_seconds)),
     )
     config.hotkeys.bindings = {**DEFAULT_HOTKEYS, **config.hotkeys.bindings}
+    config.takeoff_assist.automatic_verdicts = False
+    config.takeoff_assist.automatic_foul_sound = False
+    config.shuttle.shuttle_action = "scrub_frame"
     # Repair angles written by older calibration paths before strict validation.
     config.display.guide_angle_deg = normalize_guide_angle_deg(config.display.guide_angle_deg)
     config.validate()
@@ -654,7 +660,7 @@ def config_from_dict(data: dict[str, Any]) -> AppConfig:
 def load_config(path: str | Path) -> AppConfig:
     path = Path(path)
     if not path.exists():
-        config = AppConfig()
+        config = referee_default_config()
         save_config(config, path)
         return config
     try:
@@ -669,9 +675,22 @@ def load_config(path: str | Path) -> AppConfig:
             backup or "unavailable",
             exc,
         )
-        config = AppConfig()
+        config = referee_default_config()
         save_config(config, path)
         return config
+
+
+def referee_default_config() -> AppConfig:
+    """New installations open an independent video review workspace."""
+    config = AppConfig()
+    config.competition.enabled = False
+    config.competition.show_competition_board = False
+    config.display.show_attempts_panel = False
+    config.display.layout = "replay_only"
+    config.display.show_live_preview = False
+    config.timeline.detail_window_seconds = 3.0
+    config.shuttle.shuttle_action = "scrub_frame"
+    return config
 
 
 def _quarantine_invalid_config(path: Path) -> Path | None:

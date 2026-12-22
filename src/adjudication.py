@@ -43,6 +43,10 @@ class BoardReferenceState:
     angle_deg: float = 0.0
     width_px: int = 1
     roi: list[float] = field(default_factory=list)
+    camera_signature: str = ""
+    board_corners: list[list[float]] = field(default_factory=list)
+    foul_area: list[list[float]] = field(default_factory=list)
+    projection: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -64,9 +68,12 @@ class AdjudicationRecord:
     freeze_wall_time: float
     verdict: str = "Not decided"
     verdict_source: str = ""
+    verdict_scope: str = "legacy"
     verdict_wall_time: float = 0.0
     decision_latency_seconds: float | None = None
     correction_count: int = 0
+    decision_history: list[dict[str, Any]] = field(default_factory=list)
+    association_history: list[dict[str, Any]] = field(default_factory=list)
     distance_cm: int | None = None
     distance_source: str = ""
     wind_tenths: int | None = None
@@ -265,23 +272,47 @@ class AdjudicationSessionStore:
         board_reference: BoardReferenceState | None = None,
         source: str = "manual",
         now: float | None = None,
+        evidence_paths: tuple[Path | None, Path | None, Path] | None = None,
     ) -> AdjudicationRecord:
+        if source == "auto_detect":
+            raise ValueError("Automatic detection cannot record a verdict")
         with self._lock:
             current = self._records.get(record_id)
             if current is None:
                 raise KeyError(record_id)
             updated = self._record_from_dict(self._record_to_dict(current))
         timestamp = time.time() if now is None else float(now)
+        if current.verdict_wall_time:
+            updated.decision_history.append({
+                "verdict": current.verdict, "source": current.verdict_source,
+                "scope": current.verdict_scope,
+                "wall_time": current.verdict_wall_time,
+                "frame_index": current.selected_frame_index,
+                "frame_timestamp_ns": current.selected_frame_timestamp_ns,
+                "evidence": asdict(current.evidence),
+            })
         if current.verdict != verdict and current.verdict_wall_time:
             updated.correction_count += 1
         updated.verdict = verdict
         updated.verdict_source = source
+        updated.verdict_scope = "takeoff" if frame_index is not None and frame_timestamp_ns else "administrative"
         updated.verdict_wall_time = timestamp
         updated.decision_latency_seconds = max(0.0, timestamp - updated.freeze_wall_time)
         updated.selected_frame_index = frame_index
         updated.selected_frame_timestamp_ns = int(frame_timestamp_ns)
         if board_reference is not None:
             updated.board_reference = board_reference
+        if evidence_paths is not None:
+            raw, annotated, metadata = evidence_paths
+            paths = {"raw": raw, "annotated": annotated, "metadata": metadata}
+            updated.evidence = EvidenceAssets(
+                raw_path=str(raw) if raw else "",
+                annotated_path=str(annotated) if annotated else "",
+                metadata_path=str(metadata),
+                hashes={name: file_sha256(path) for name, path in paths.items() if path is not None},
+            )
+        elif current.verdict_wall_time and (current.verdict != verdict or current.selected_frame_index != frame_index):
+            updated.evidence = EvidenceAssets()
         updated.updated_at = timestamp
         self._commit_event("upsert_record", {"record": self._record_to_dict(updated)})
         return self.get(record_id)  # type: ignore[return-value]
@@ -310,6 +341,31 @@ class AdjudicationSessionStore:
         updated.updated_at = time.time()
         self._commit_event("upsert_record", {"record": self._record_to_dict(updated)})
         return self.get(record_id)  # type: ignore[return-value]
+
+    def associate_attempt(self, record_id: str, athlete: AthleteContext,
+                          attempt_number: int, phase: str) -> AdjudicationRecord:
+        """Change only the association; the pinned media and ruling stay intact."""
+        if athlete.competitor_number <= 0 or attempt_number <= 0:
+            raise ValueError("An explicit athlete and attempt are required")
+        with self._lock:
+            current = self._records.get(record_id)
+            if current is None:
+                raise KeyError(record_id)
+            if any(item.record_id != record_id and item.athlete.group == athlete.group
+                   and item.athlete.competitor_number == athlete.competitor_number
+                   and item.attempt_number == attempt_number for item in self._records.values()):
+                raise ValueError("The chosen attempt already has a record")
+            updated = self._record_from_dict(self._record_to_dict(current))
+            updated.association_history.append({
+                "athlete": asdict(current.athlete), "attempt_number": current.attempt_number,
+                "phase": current.competition_phase, "changed_at": time.time(),
+            })
+            updated.athlete = AthleteContext(**asdict(athlete))
+            updated.attempt_number = attempt_number
+            updated.competition_phase = phase
+            updated.updated_at = time.time()
+            self._commit_event("upsert_record", {"record": self._record_to_dict(updated)})
+            return self.get(record_id)  # type: ignore[return-value]
 
     def set_evidence(
         self,

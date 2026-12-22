@@ -45,5 +45,5 @@ def test_shuttle_settings_route_jog_ring_and_button_press_release():
 
     poller._read_loop(Device(), 0x0020)
     assert [events.get_nowait() for _ in range(events.qsize())] == [
-        ("step_frame", 1), ("hold_playback", 1), ("select_attempt", 1), ("hold_playback", 0),
+        ("step_frame", 1), ("hold_playback", 1), ("step_frame", 2), ("hold_playback", 0),
     ]

@@ -14,7 +14,7 @@ ONE_SHOT_ACTIONS = {
     "add_marker", "save_frame", "export_attempt", "toggle_attempts",
     "toggle_timeline", "toggle_live_preview", "toggle_fullscreen",
     "reset_view", "toggle_guide", "decision_valid", "decision_foul",
-    "decision_review", "clear_all_recordings", "toggle_comparison",
+    "decision_review", "decision_not_decided", "mark_passed", "clear_all_recordings", "toggle_comparison",
     "timer_toggle", "open_top_view",
 }
 
@@ -81,6 +81,8 @@ class HotkeyRouter:
                 release = hotkey_to_sequence(hotkey, release=True)
                 token = f"{action_name}:{hotkey}"
                 def on_press(_event, token=token, action=action):
+                    if _event.widget.winfo_class() in {"Entry", "TEntry", "Text", "TCombobox", "Spinbox", "TSpinbox"}:
+                        return None
                     if self._handle_override(_event):
                         return "break"
                     if token not in self._held:
@@ -94,6 +96,8 @@ class HotkeyRouter:
                 self._sequences.extend([press, release])
             else:
                 def handler(_event, action=action):
+                    if _event.widget.winfo_class() in {"Entry", "TEntry", "Text", "TCombobox", "Spinbox", "TSpinbox"}:
+                        return None
                     if self._handle_override(_event):
                         return "break"
                     action(); return "break"
@@ -122,6 +126,8 @@ class HotkeyRouter:
         return bool(self._key_override and self._key_override(event))
 
     def _generic_keypress(self, event: tk.Event) -> str | None:
+        if event.widget.winfo_class() in {"Entry", "TEntry", "Text", "TCombobox", "Spinbox", "TSpinbox"}:
+            return None
         return "break" if self._handle_override(event) else None
 
     def clear(self) -> None:

@@ -42,6 +42,28 @@ def test_measurement_parsing_uses_whole_centimetres():
         parse_wind_metres_per_second("1.75")
 
 
+def test_observation_evidence_is_committed_together_and_auto_verdict_rejected(tmp_path):
+    store = AdjudicationSessionStore(tmp_path / "session")
+    record = store.ensure_attempt(_attempt())
+    with pytest.raises(ValueError):
+        store.record_verdict(record.record_id, "Foul", frame_index=3, frame_timestamp_ns=100, source="auto_detect")
+    with pytest.raises(OSError):
+        store.record_verdict(record.record_id, "Foul", frame_index=3, frame_timestamp_ns=100,
+                             evidence_paths=(None, None, tmp_path / "missing.json"))
+    assert store.get(record.record_id).verdict == "Not decided"
+    metadata = tmp_path / "evidence.json"
+    metadata.write_text("{}", encoding="utf-8")
+    saved = store.record_verdict(record.record_id, "Review", frame_index=3, frame_timestamp_ns=100,
+                                 evidence_paths=(None, None, metadata))
+    assert saved.verdict_scope == "takeoff"
+    assert saved.evidence.hashes["metadata"]
+    corrected = store.record_verdict(record.record_id, "Valid", frame_index=4, frame_timestamp_ns=110)
+    assert corrected.decision_history[-1]["verdict"] == "Review"
+    assert corrected.decision_history[-1]["evidence"]["metadata_path"] == str(metadata)
+    store.close()
+    assert AdjudicationSessionStore(tmp_path / "session").get(record.record_id).verdict == "Valid"
+
+
 def test_verdict_and_measurement_survive_without_temporary_media(tmp_path):
     store = AdjudicationSessionStore(tmp_path / "session")
     attempt = _attempt()

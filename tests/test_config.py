@@ -1,6 +1,6 @@
 from dataclasses import asdict
 
-from src.config import AppConfig, apply_low_resource_mode, config_from_dict, load_config, save_config
+from src.config import AppConfig, apply_low_resource_mode, config_from_dict, load_config, save_config, referee_default_config
 
 
 def test_config_round_trip(tmp_path):
@@ -92,10 +92,10 @@ def test_corrupt_config_is_quarantined_and_replaced_with_defaults(tmp_path):
 
     loaded = load_config(path)
 
-    assert loaded == AppConfig()
+    assert loaded == referee_default_config()
     assert path.exists()
     assert path.with_name('config.json.corrupt').read_text(encoding='utf-8') == '{"camera": ['
-    assert load_config(path) == AppConfig()
+    assert load_config(path) == referee_default_config()
 
 
 def test_invalid_nested_config_is_recovered(tmp_path):

@@ -125,15 +125,20 @@ class AttemptManager:
         *,
         select: bool | None = None,
         retain_until_deleted: bool = False,
+        capture_reference: dict | None = None,
+        capture_source: str = "",
     ) -> AttemptSession | None:
         newest = self.ring_buffer.newest()
         if newest is None:
             return None
         freeze_ns = freeze_timestamp_ns or newest.timestamp_ns
+        oldest = self.ring_buffer.oldest()
+        if oldest is None or freeze_ns < oldest.timestamp_ns:
+            return None
         start_ns = freeze_ns - int(self.config.pre_seconds * 1_000_000_000)
         packets = self.ring_buffer.snapshot_between(start_ns, freeze_ns)
         if not packets:
-            packets = [newest]
+            return None
         now = time.time()
         select_new = self.config.auto_select_new if select is None else select
         with self._lock:
@@ -167,6 +172,8 @@ class AttemptManager:
                 media_end_timestamp_ns=packets[-1].timestamp_ns,
                 selected=select_new,
                 retain_until_deleted=retain_until_deleted or competitor_number > 0,
+                capture_reference=dict(capture_reference or {}),
+                capture_source=capture_source,
                 competitor_group=competitor_group,
                 competitor_number=competitor_number,
                 competitor_attempt_number=competitor_attempt_number,
@@ -305,7 +312,7 @@ class AttemptManager:
             attempt = self._find_locked(attempt_id)
             return list(attempt.packets) if attempt else []
 
-    def set_decision(self, attempt_id: int, decision: AttemptDecision) -> bool:
+    def set_decision(self, attempt_id: int, decision: AttemptDecision, *, wall_time: float | None = None) -> bool:
         with self._lock:
             attempt = self._find_locked(attempt_id)
             if attempt is None:
@@ -314,7 +321,7 @@ class AttemptManager:
             if attempt.decision is AttemptDecision.REVIEW and decision is not AttemptDecision.REVIEW:
                 attempt.expires_at_wall_time = time.time() + self.config.retention_minutes * 60
             attempt.decision = decision
-            attempt.decision_wall_time = time.time()
+            attempt.decision_wall_time = time.time() if wall_time is None else wall_time
             self._write_metadata_locked(attempt)
         self.event_queue.put(("attempt_updated", attempt_id))
         return True
@@ -325,6 +332,23 @@ class AttemptManager:
             if attempt is None:
                 return False
             attempt.adjudication_record_id = str(record_id)
+            self._write_metadata_locked(attempt)
+        self.event_queue.put(("attempt_updated", attempt_id))
+        return True
+
+    def set_association(self, attempt_id: int, group: str, competitor: int,
+                        attempt_number: int, phase: str) -> bool:
+        with self._lock:
+            attempt = self._find_locked(attempt_id)
+            if attempt is None:
+                return False
+            attempt.competitor_group = group
+            attempt.competitor_number = competitor
+            attempt.competitor_attempt_number = attempt_number
+            attempt.competition_phase = phase
+            attempt.retain_until_deleted = True
+            # Linking historical evidence must not advance the active rotation.
+            attempt.rotation_completed = True
             self._write_metadata_locked(attempt)
         self.event_queue.put(("attempt_updated", attempt_id))
         return True
@@ -974,6 +998,8 @@ class AttemptManager:
             "retain_until_deleted": attempt.retain_until_deleted,
             "quality_warning": attempt.quality_warning,
             "adjudication_record_id": attempt.adjudication_record_id,
+            "capture_reference": attempt.capture_reference,
+            "capture_source": attempt.capture_source,
             "video": attempt.temp_video_path.name if attempt.temp_video_path else None,
             "fps": attempt.fps,
             "frame_count": attempt.frame_count,
@@ -1068,6 +1094,8 @@ class AttemptManager:
                 counts_for_rotation=bool(data.get("counts_for_rotation", True)),
                 quality_warning=str(data.get("quality_warning", "")),
                 adjudication_record_id=str(data.get("adjudication_record_id", "")),
+                capture_reference=dict(data.get("capture_reference", {})),
+                capture_source=str(data.get("capture_source", "")),
                 temp_video_path=video_path,
                 temp_metadata_path=path,
                 fps=float(data["fps"]),

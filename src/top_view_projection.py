@@ -2448,6 +2448,7 @@ class TopViewProjectionWindow:
         automatic_advisory_status: str = "",
         automatic_advisory_confidence: float | None = None,
         judge_identity: str = "",
+        calibration_locked: bool = False,
     ) -> None:
         self.master, self.palette, self.language = master, palette, language
         self.attempt_id, self.packets = attempt_id, list(packets)
@@ -2456,6 +2457,7 @@ class TopViewProjectionWindow:
         self.on_calibration_saved, self.on_confirm, self.on_close = on_calibration_saved, on_confirm, on_close
         self.on_foul_area_saved = on_foul_area_saved
         self.judge_identity = judge_identity
+        self.calibration_locked = calibration_locked
         self._saved_foul_area = tuple(tuple(map(float, point)) for point in foul_area)
         self.calibration, self.calibration_warning = calibration, calibration_warning
         self.candidates = list(candidates or [])
@@ -2615,6 +2617,8 @@ class TopViewProjectionWindow:
             elif len(self._toolbar_buttons) == 5:
                 label = ttk.Label(toolbar, text=self._text("CALIBRATION", "KALIBRACE"), style="ProjectionCategory.TLabel"); label.pack(side="left", padx=(4, 4)); self._toolbar_category_labels.append(label)
             button = ttk.Button(toolbar, text=self._text(*text_pair), style="Toolbar.TButton", command=command)
+            if self.calibration_locked and text_pair[0] in {"Edit board", "Edit foul line", "Flip legal side"}:
+                button.state(["disabled"])
             button.pack(side="left", padx=(0, 5))
             self._toolbar_buttons.append(button)
             if len(self._toolbar_buttons) in {3, 4, 5}:
@@ -3305,6 +3309,8 @@ class TopViewProjectionWindow:
         self.close()
 
     def _set_edit_layer(self, layer: str | None) -> None:
+        if self.calibration_locked and layer in {"board", "foul"}:
+            return
         was_editing = self._edit_layer is not None
         self._edit_layer = None if layer is None or self._edit_layer == layer else layer
         self._set_precision_mode(self._edit_layer is not None)
@@ -3514,6 +3520,8 @@ class TopViewProjectionWindow:
         return "break"
 
     def _update_calibration_from_edits(self) -> None:
+        if self.calibration_locked:
+            return
         if len(self._foul_area_points) == 4:
             self._foul_points = list(foul_line_from_area_px(self._foul_area_points, self._board_points))
         if len(self._board_points) != 4 or len(self._foul_points) != 2: return
@@ -4270,11 +4278,13 @@ class TopViewProjectionWindow:
         return "break"
 
     def _flip_legal_side(self) -> None:
-        if self.calibration is None: return
+        if self.calibration is None or self.calibration_locked: return
         self.calibration = replace(self.calibration, legal_side_flipped=not self.calibration.legal_side_flipped)
         self.on_calibration_saved(self.calibration); self._invalidate_results()
 
     def _open_camera_profile_wizard(self) -> None:
+        if self.calibration_locked:
+            return
         dialog = tk.Toplevel(self.window); center_popup(dialog); dialog.title(self._text("Advanced camera profile", "Pokročilý profil kamery")); dialog.transient(self.window)
         frame = ttk.Frame(dialog, style="Panel.TFrame", padding=16); frame.pack(fill="both", expand=True)
         ttk.Label(frame, text=self._text("Optional checkerboard camera profile", "Volitelný profil kamery se šachovnicí"), style="Title.TLabel").pack(anchor="w")

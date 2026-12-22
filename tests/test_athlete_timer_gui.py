@@ -45,7 +45,7 @@ def _config(tmp_path):
 def test_athlete_timer_gui_workflow_and_rendering(tmp_path, jpeg_frame):
     config, path = _config(tmp_path)
     root = tk.Tk(); app = MainWindow(root, config, path); messages = []
-    app._show_message = lambda message, _seconds=0: messages.append(message)
+    app._show_message = lambda message, _seconds=0, *_args: messages.append(message)
     try:
         # Click and hotkey use the same start/stop action.
         root.update()

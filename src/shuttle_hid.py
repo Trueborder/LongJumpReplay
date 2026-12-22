@@ -127,10 +127,16 @@ class ShuttleHIDPoller:
         previous_buttons: set[int] = set()
         shuttle_armed = True
         last_attempt_switch = 0.0
+        last_scrub = 0.0
+        shuttle = 0
         button_actions = {button: action for action, button in self.config.button_map.items()}
         while not self._stop.is_set():
             data = device.read(6, self.config.poll_timeout_ms)
             if not data:
+                now = time.perf_counter()
+                if shuttle and self.config.shuttle_action == "scrub_frame" and now - last_scrub >= .10:
+                    self.action_queue.put(("step_frame", shuttle))
+                    last_scrub = now
                 continue
             shuttle, jog, buttons = parse_shuttle_packet(data, product_id, previous_jog)
             self.last_shuttle, self.last_jog, self.last_buttons = shuttle, jog, set(buttons)
@@ -143,6 +149,9 @@ class ShuttleHIDPoller:
             now = time.perf_counter()
             if shuttle == 0:
                 shuttle_armed = True
+            elif self.config.shuttle_action == "scrub_frame" and now - last_scrub >= .10:
+                self.action_queue.put(("step_frame", shuttle))
+                last_scrub = now
             elif shuttle_armed and self.config.shuttle_action == "select_attempt":
                 if (now - last_attempt_switch) * 1000 >= self.config.shuttle_debounce_ms:
                     self.action_queue.put(("select_attempt", 1 if shuttle > 0 else -1))

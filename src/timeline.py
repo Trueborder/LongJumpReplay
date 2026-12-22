@@ -674,7 +674,7 @@ class ProfessionalTimeline(tk.Canvas):
             self._set_zoom_from_x(event.x)
             return "break"
         region = self._region_for_y(event.y)
-        if model is None or model.is_live or region is None:
+        if model is None or region is None:
             return "break"
         self._drag_region = region
         self._drag_start_x = event.x
@@ -686,7 +686,8 @@ class ProfessionalTimeline(tk.Canvas):
             detail_start, detail_end = centered_window(model.playhead_ns, self.detail_seconds)
             target = self._x_to_time(event.x, detail_start, detail_end, self.SIDE_PAD, self.winfo_width() - self.SIDE_PAD)
             self._drag_start_playhead_ns = self._clamp_to_media(target)
-            self._queue_seek(self._drag_start_playhead_ns)
+            if not model.is_live:
+                self._queue_seek(self._drag_start_playhead_ns)
         return "break"
 
     def _on_drag(self, event) -> str:
@@ -707,6 +708,9 @@ class ProfessionalTimeline(tk.Canvas):
 
     def _on_release(self, event) -> str:
         commit_zoom = self._zoom_dragging
+        if (self._drag_region == "detail" and self.model is not None and self.model.is_live
+                and event is not None and abs(event.x - self._drag_start_x) < 5):
+            self._queue_seek(self._drag_start_playhead_ns)
         self._drag_region = None
         self._zoom_dragging = False
         if commit_zoom:
