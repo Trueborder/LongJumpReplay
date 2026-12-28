@@ -56,6 +56,36 @@ describe("public contact endpoint", () => {
     expect(response.headers.get("Access-Control-Allow-Origin")).toBe("https://tomaspisar.cz");
   });
 
+  it.each(["https://novaryn.cz", "https://www.novaryn.cz"])("allows only matching contact challenges for %s", async origin => {
+    const url = "https://api.example.com/api/contact";
+    const preflight = await handler.fetch(new Request(url, { method: "OPTIONS", headers: { Origin: origin } }), env());
+    expect(preflight.status).toBe(204);
+    expect(preflight.headers.get("Access-Control-Allow-Origin")).toBe(origin);
+    expect(preflight.headers.get("Vary")).toContain("Origin");
+    const verify = vi.fn().mockResolvedValueOnce(Response.json({success:true, hostname:"other.example"}))
+      .mockResolvedValueOnce(Response.json({success:true, hostname:new URL(origin).hostname}))
+      .mockResolvedValueOnce(new Response(null, {status:200}));
+    vi.stubGlobal("fetch", verify);
+    const submit = () => handler.fetch(new Request(url, {
+      method:"POST", headers:{ Origin:origin, "Content-Type":"application/json" },
+      body:JSON.stringify({name:"Ada",email:"ada@example.com",topic:"club",message:"Please quote a club licence.",turnstile_token:"token"})
+    }), env());
+    expect((await submit()).status).toBeGreaterThanOrEqual(400);
+    expect(verify).toHaveBeenCalledTimes(1);
+    const success = await submit();
+    expect(success.status).toBe(200);
+    expect(success.headers.get("Access-Control-Allow-Origin")).toBe(origin);
+    expect(verify).toHaveBeenCalledTimes(3);
+  });
+
+  it.each(["https://novaryn.cz.example.com","https://api.novaryn.cz","http://novaryn.cz","https://novaryn.cz:444","null"])("denies unexpected contact preflight from %s", async origin => {
+    const response = await handler.fetch(new Request("https://api.example.com/api/contact", {
+      method:"OPTIONS", headers:{Origin:origin}
+    }), env());
+    expect(response.status).toBe(403);
+    expect(response.headers.has("Access-Control-Allow-Origin")).toBe(false);
+  });
+
   it("rejects a foreign origin before processing the form", async () => {
     const fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);

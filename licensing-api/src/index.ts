@@ -111,7 +111,12 @@ const MAX_BODY_BYTES = 16_384;
 const PASSWORD_MIN_LENGTH = 12;
 const PASSWORD_MAX_LENGTH = 128;
 const SETUP_TOKEN_TTL_SECONDS = 15 * 60;
-const CONTACT_ORIGIN = "https://tomaspisar.cz";
+const CONTACT_ORIGINS = new Set(["https://tomaspisar.cz", "https://novaryn.cz", "https://www.novaryn.cz"]);
+
+function acceptsContactOrigin(request: Request): boolean {
+  const origin = request.headers.get("Origin");
+  return origin === null || CONTACT_ORIGINS.has(origin);
+}
 const CONTACT_TOPICS = new Set(["support", "licence", "club", "bug", "feedback", "general"]);
 const LJR_TAX_NOTICE = "[[VAT_TREATMENT]] — daňové zacházení potvrďte před zveřejněním prodeje.";
 const LJR_SUPPORT_EMAIL = "info@tomaspisar.cz";
@@ -216,11 +221,12 @@ function withPortalCors(response: Response, request: Request, env: Env): Respons
 
 function contactCorsHeaders(request: Request): Headers {
   const headers = new Headers();
-  if (request.headers.get("Origin") === CONTACT_ORIGIN) {
-    headers.set("Access-Control-Allow-Origin", CONTACT_ORIGIN);
+  const origin = request.headers.get("Origin");
+  headers.set("Vary", "Origin");
+  if (origin && CONTACT_ORIGINS.has(origin)) {
+    headers.set("Access-Control-Allow-Origin", origin);
     headers.set("Access-Control-Allow-Headers", "Content-Type, X-CSRF-Token");
     headers.set("Access-Control-Allow-Methods", "POST, OPTIONS");
-    headers.set("Vary", "Origin");
   }
   return headers;
 }
@@ -244,13 +250,16 @@ async function verifyContactTurnstile(request: Request, env: Env, token: string)
     body,
   });
   if (!response.ok) return false;
-  const result = await response.json() as { success?: boolean };
+  const result = await response.json() as { success?: boolean; hostname?: string };
+  const origin = request.headers.get("Origin");
+  if (origin && CONTACT_ORIGINS.has(origin) && origin !== "https://tomaspisar.cz") {
+    return result.success === true && result.hostname === new URL(origin).hostname;
+  }
   return result.success === true;
 }
 
 export async function contact(request: Request, env: Env): Promise<Response> {
-  const origin = request.headers.get("Origin");
-  if (origin && origin !== CONTACT_ORIGIN) return fail("forbidden", "This request is not allowed.", 403);
+  if (!acceptsContactOrigin(request)) return fail("forbidden", "This request is not allowed.", 403);
   let data: Record<string, unknown>;
   try {
     data = await readJson(request);
@@ -2171,7 +2180,7 @@ export default {
         return env.ASSETS.fetch(request);
       }
       if (request.method === "OPTIONS" && path === "/api/contact") {
-        if (request.headers.get("Origin") && request.headers.get("Origin") !== CONTACT_ORIGIN) {
+        if (!acceptsContactOrigin(request)) {
           return new Response(null, { status: 403 });
         }
         return withContactCors(new Response(null, { status: 204 }), request);
